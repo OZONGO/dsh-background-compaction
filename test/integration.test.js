@@ -53,6 +53,13 @@ function application(options = {}) {
     measure: () => ({ totalTokens: 0, surfaceTokens: 0, nodes: [] }),
   })
   app.provide('sessions', { async flush() {} })
+  // `BasicCompactionEngine` registers its answered-route projection in the
+  // constructor and reads it inside `summarize()`; the stub resolves to a
+  // handle whose state is always absent, so every summary follows the
+  // conversation route exactly like a session that never answered.
+  app.provide('sessionProjections', {
+    register: async () => ({ stateOf: () => undefined, dispose: async () => {} }),
+  })
   return { app, calls }
 }
 
@@ -92,6 +99,15 @@ test('mounts on a real Cordis context and provides ctx.compaction', () => {
   assert.equal(typeof registered.summarize, 'function')
   assert.equal(typeof registered.compactIfNeeded, 'function')
   assert.equal(engine.constructor.name, 'BackgroundCompactionEngine')
+})
+
+test('activates through Cordis the way the Loader mounts it', async () => {
+  // `new Engine(...)` skips Cordis activation; the Loader goes through
+  // `ctx.plugin()`, which waits for every `static inject` service and then
+  // awaits the inherited `[Service.init]` (the answered-route projection).
+  const { app } = application()
+  await app.plugin(BackgroundCompactionEngine, { auto: true })
+  assert.equal(app.get('compaction')?.constructor?.name, 'BackgroundCompactionEngine')
 })
 
 test('summarize falls through to the model when nothing is held', async () => {
@@ -403,13 +419,16 @@ test('an open breaker probes once its cooldown has elapsed', async () => {
     const agent = agentFor(sessionValue)
     const signal = new AbortController().signal
     const next = () => ({ kind: 'enter', messages: [] })
+    // `agent/pre-step` carries the step's selected route; the base engine prices
+    // it and skips its own pressure path when it equals the last routed header.
+    const modelSelection = { provider: 'deepseek', model: 'deepseek-v4' }
 
     engine.lastFailureAt = Date.now()
-    await app.waterfall('agent/pre-step', { agent, signal }, next)
+    await app.waterfall('agent/pre-step', { agent, signal, modelSelection }, next)
     assert.equal(engine.held.get(sessionValue.id), undefined, 'the breaker is still open')
 
     engine.lastFailureAt = Date.now() - 5_000
-    await app.waterfall('agent/pre-step', { agent, signal }, next)
+    await app.waterfall('agent/pre-step', { agent, signal, modelSelection }, next)
     assert.ok(engine.held.get(sessionValue.id) !== undefined, 'the probe starts a generation')
     await Promise.all([...engine.pending])
   })

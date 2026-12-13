@@ -37,6 +37,10 @@ DSH 原生压缩（`dsh-compaction-basic`）在 `agent/pre-step` 时测压 → �
 
 ## 2. 安装
 
+> **版本要求：DSH `0.3.0-rc.1` 或更高的 `0.3.x`。** 插件在 `package.json` 的 `engines.dsh`
+> 里声明这条要求；0.2.x 会被明确拒绝（宿主日志 `skipping profile bundle`，插件页显示不兼容），
+> 因为 0.3 的 `BasicCompactionEngine` 在构造时就要读 `ctx.sessionProjections`。
+
 ### 2.1 从本地目录安装（开发）
 
 ```bash
@@ -276,18 +280,30 @@ background-compaction: summarize miss …   指纹没命中，回退真实调用
 - `auto: false` 时后台完全停止。
 - 子类只覆盖 2 个方法；`@deepseek-ai/dsh-compaction-basic` 升级时先跑 `npm test`（含真实 Session 的换入测试）。
 
+### 7.1 DSH 0.3.0-rc.1 适配
+
+0.3 改了三处本插件踩到的面，逐条对应如下（`npm test` 全部覆盖）：
+
+| 变化 | 症状 | 本插件的处理 |
+|---|---|---|
+| `BasicCompactionEngine.static inject` 新增 `sessionProjections`，构造函数里就要 `this.ctx.sessionProjections.register(...)` | 子类的 `static inject` 会把父类的表**整表替换**；漏掉这一项就不再等待该服务，只要它没有恰好先挂好（重排、热重载、精简组合）就是 `Cannot read properties of undefined (reading 'register')` | `BackgroundCompactionEngine.static inject` 补上 `sessionProjections` |
+| 模型目录从 `remote.session.modelCatalog()` 移到 `remote.models.catalog()`（0.2.3-alpha.3） | 设置页「摘要模型」永远是「模型目录不可用」 | 客户端改调 `ctx.remote.models.catalog()`，子 context 的注入表从 `remote.session` 换成 `remote.models` |
+| `@deepseek-ai/dsh-session` 不再是插件，`Session`/`SessionStore` 迁到 `@deepseek-ai/dsh-session-store`，Session 由 `SessionData` 构造 | 只有测试受影响（插件运行时不 import 这两个包） | `test/swap.test.js` 改用 `checkSessionLog` + `ArraySessionData` + `Session.fromData` |
+
+同时 `agent/pre-step` 的 payload 现在带 `modelSelection`，父类会先用它做「模型切换前压缩」；本插件不读这个字段，行为不变（切换目标模型时仍由原生引擎同步压缩，held 摘要按路由失效规则丢弃）。
+
 ---
 
 ## 8. 开发
 
 ```bash
-npm test          # 116 个用例：纯函数 + 真实 Cordis 上下文 + 真实 Session 换入
+npm test          # 117 个用例：纯函数 + 真实 Cordis 上下文 + 真实 Session 换入
 ```
 
 测试要点：
 
 - `test/spec.test.js` —— 200k 窗口的阈值必须等于 **68928**（锁死阈值数学）
-- `test/swap.test.js` —— 用**真实的 `@deepseek-ai/dsh-session` Session** 跑完整换入，断言"模型调用次数不增加"
+- `test/swap.test.js` —— 用**真实的 `@deepseek-ai/dsh-session-store` Session** 跑完整换入，断言"模型调用次数不增加"
 - `test/integration.test.js` —— 真实 Cordis `Context` + 真实 `BasicCompactionEngine` 父类
 - `test/remote.test.js` —— 客户端内联的 Remote 契约必须与宿主模块一致
 - `test/settings.test.js` —— 原子写、损坏文件容错、未知键保留
@@ -308,14 +324,24 @@ New-Item -ItemType Junction `
 
 或者直接用 `pnpm add file:<path>`（pnpm 自己会建正确的链接）。
 
-本地跑测试时同理，`node_modules/@deepseek-ai` 也必须是**链接**而不是复制 ——
-否则运行时会加载第二份 DSH 包，得到不同的 `Service` 类对象：
+### 8.2 测试用的 DSH 包从 npm 装，不要链到安装目录
 
-```powershell
-New-Item -ItemType Junction `
-  -Path "node_modules\@deepseek-ai" `
-  -Target "<DSH app>\resources\app\node_modules\@deepseek-ai"
+`devDependencies` 把测试要用的 DSH 包钉在 `0.3.0-rc.1`：
+
+```bash
+npm install          # 装 devDependencies，然后 npm test
 ```
+
+**不要**再把 `node_modules/@deepseek-ai` 做成指向 DSH 安装目录的 junction：
+0.3 的桌面包在 `resources/app.asar` 里，junction 指向 asar 内的路径在文件系统层面
+根本不存在（只有 Electron 自己的 fs 补丁能读），`node --test` 会直接找不到模块。
+
+这些本地副本**不会**污染运行中的宿主：DSH 的 profile 解析层（`dsh-app-boot` 的
+`profile-resolution`）对**链接进来的插件**会按 `peerDependencies` 逐层拦截——插件
+`package.json` 里声明的每个 peer，在最靠内的那个 `node_modules` 位置上直接解析到
+**安装目录里的同一份**，所以 `BackgroundCompactionEngine` 和宿主拿到的是同一个
+`BasicCompactionEngine` / `Service` 类对象。**这正是 peer 范围必须写对的原因**：
+范围写错不只是「版本不匹配」，而是解析不到宿主那份。
 
 ---
 

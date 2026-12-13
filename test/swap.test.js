@@ -2,14 +2,23 @@
  * Real-session swap.
  *
  * This is the acceptance criterion in miniature: build a genuine
- * `@deepseek-ai/dsh-session` Session, let the engine summarize a span in the
- * background, then commit it through the inherited `compactRegion` transaction
- * and assert that
+ * `@deepseek-ai/dsh-session-store` Session over real `Session` data, let the
+ * engine summarize a span in the background, then commit it through the
+ * inherited `compactRegion` transaction and assert that
  *
- * - the durable log gained the four compaction events,
+ * - the durable log gained the compaction events,
  * - the surface now derives `system + checkpoint + retained tail`,
  * - the retained tail is the most recent turn verbatim, and
  * - the swap cost **zero** additional model calls.
+ *
+ * Since DSH 0.2.3 the Session classes moved out of `@deepseek-ai/dsh-session`
+ * into `@deepseek-ai/dsh-session-store`, and a Session is constructed from
+ * `SessionData` rather than from a raw event array. This file therefore builds
+ * `checkSessionLog()` output, wraps it in `ArraySessionData`, and hands that to
+ * `Session.fromData()`. The two states the transaction reads — the routed
+ * request header and the tool history — come from a stub `sessionData` service;
+ * everything else (surface replay, `compaction/*` appends, replacement
+ * messages) is the real implementation.
  */
 
 import assert from 'node:assert/strict'
@@ -20,7 +29,9 @@ import test, { after } from 'node:test'
 
 import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, checkSessionLog } from '@deepseek-ai/dsh-session'
+import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
+import { Session } from '@deepseek-ai/dsh-session-store'
 
 import { BackgroundCompactionEngine } from '../src/host/engine.js'
 import { selectRange } from '../src/host/range.js'
@@ -28,6 +39,49 @@ import { selectRange } from '../src/host/range.js'
 const HOME = mkdtempSync(join(tmpdir(), 'dsh-bgc-swap-'))
 process.env.DSH_HOME = HOME
 after(() => rmSync(HOME, { recursive: true, force: true }))
+
+/** The routed request header every request in this file is measured under. */
+const REQUEST_HEADER = Object.freeze({
+  config: Object.freeze({ provider: 'deepseek', model: 'm', maxTokens: 65_536 }),
+})
+
+/**
+ * The empty tool-history state.
+ *
+ * `Session.toolHistory()` runs the real `snapshotToolHistory()` fold over
+ * whatever the state holds; an empty pool with no active declarations is the
+ * state a tool-less session legitimately carries, so the real fold returns an
+ * empty history without needing the private state factory.
+ */
+const EMPTY_TOOL_HISTORY = Object.freeze({
+  pool: [],
+  headers: undefined,
+  declared: {},
+  active: [],
+  available: [],
+  baselineSeq: undefined,
+  history: { tools: [], updates: [] },
+})
+
+/**
+ * A `sessionData` service that serves the two states this transaction reads.
+ *
+ * The real service folds registered state definitions out of the log; this one
+ * answers the same accessors with the fixed values a tool-less session would
+ * have produced, which keeps `Session` itself real.
+ */
+class StubSessionData extends SessionDataService {
+  /**
+   * @param {object} _data - session data being read.
+   * @param {string} key - registered state key.
+   * @returns {object} state entry.
+   */
+  getState(_data, key) {
+    if (key === 'requestHeader') return { value: REQUEST_HEADER, meta: {} }
+    if (key === 'toolHistory') return { value: EMPTY_TOOL_HISTORY, meta: {} }
+    return { value: null, meta: {} }
+  }
+}
 
 /**
  * Build a real session: system prompt, one complete turn, and a pending prompt.
@@ -55,24 +109,31 @@ function buildSession() {
     event('system/message', { message: system }, true),
     event('turn/start', { turn: 1 }),
     event('step/start', { turn: 1, step: 1 }),
-    event('request/header', {
-      header: { config: { provider: 'deepseek', model: 'm', maxTokens: 65_536 } },
-      reason: 'initial',
-    }),
+    event('request/header', { header: REQUEST_HEADER, reason: 'initial' }),
     event('user/message', first, true),
     event('assistant/message', { message: answer, turn: 1, step: 1, stream: [] }, true),
     event('step/end', { turn: 1, step: 1 }),
     event('step/start', { turn: 1, step: 2 }),
     event('user/message', second, true),
   ]
-  return Session.create(SessionId('swap-session'), events, {
-    version: 4,
-    id: 'swap-session',
-    createdAt: now,
-    isSeeded: false,
-    cwd: process.cwd(),
-    delegationDepth: 0,
-  })
+  const id = SessionId('swap-session')
+  const log = checkSessionLog(
+    id,
+    {
+      version: 4,
+      id,
+      createdAt: now,
+      isSeeded: false,
+      cwd: process.cwd(),
+      delegationDepth: 0,
+    },
+    events,
+    0,
+    'detached',
+  )
+  const ctx = new Context()
+  const data = new ArraySessionData(log, new StubSessionData(ctx))
+  return Session.fromData(data, { mode: 'create' })
 }
 
 /**
@@ -103,6 +164,9 @@ function application(calls) {
     estimateMessage: () => 100,
   })
   app.provide('sessions', { async flush() {} })
+  app.provide('sessionProjections', {
+    register: async () => ({ stateOf: () => undefined, dispose: async () => {} }),
+  })
   return app
 }
 

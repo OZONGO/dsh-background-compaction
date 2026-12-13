@@ -85,7 +85,14 @@ function isDeferred(error) {
  */
 export class BackgroundCompactionEngine extends BasicCompactionEngine {
   static Config = Config
-  static inject = ['llm', 'tokenMeter', 'sessions']
+  /**
+   * Services this engine reads.
+   *
+   * `sessionProjections` is not optional: `BasicCompactionEngine` registers its
+   * answered-route projection in its constructor, so a subclass that drops it
+   * crashes before the first step.
+   */
+  static inject = ['llm', 'tokenMeter', 'sessions', 'sessionProjections']
 
   /** Resolved `background` section. */
   background

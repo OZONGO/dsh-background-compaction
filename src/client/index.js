@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     // Visible build stamp: the settings panel is the only surface that can tell
     // which client bundle the renderer actually loaded, and Electron keeps the
     // previous bundle until the window itself reloads.
-    const BUILD = 'b8'
+    const BUILD = 'b9'
     const NS = 'background-compaction'
 
     /* ------------------------------------------------------------------ */
@@ -256,7 +256,10 @@ window.__ModuleLoader__.load({
               return
             }
             try {
-              const value = unwrap(await ctx.remote.session.modelCatalog(), 'catalog unavailable')
+              // DSH 0.2.3-alpha.3 moved the deployment catalog off the Session
+              // controller onto the `models` namespace, which publishes
+              // `catalog()` instead of the removed Session method.
+              const value = unwrap(await ctx.remote.models.catalog(), 'catalog unavailable')
               if (cancelled) return
               setCatalog(Array.isArray(value?.groups) ? value.groups : [])
             } catch (error) {
@@ -620,10 +623,10 @@ window.__ModuleLoader__.load({
       ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'background-compaction: dictionaries')
       ctx.effect(() => installStyles(), 'background-compaction: styles')
       const unmountRemote = await ctx.remote.$mount(REMOTE_CONTRIBUTION)
-      // `remote.session` is required because the page lists the model catalog.
+      // `remote.models` is required because the page lists the model catalog.
       // Every `remote.<ns>` read must appear in the reading context's inject
       // table; the child is the first context allowed to declare it.
-      const ui = ctx.inject([REMOTE_SERVICE, 'remote.session', 'slots', 'locale'], (child) =>
+      const ui = ctx.inject([REMOTE_SERVICE, 'remote.models', 'slots', 'locale'], (child) =>
         registerPage(child, t),
       )
       try {

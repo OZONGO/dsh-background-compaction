@@ -35,6 +35,11 @@ Turn N (summary ready)
 
 ## 2. Install
 
+> **Requires DSH `0.3.0-rc.1` or a later `0.3.x`.** The plugin declares that in
+> `engines.dsh`; 0.2.x is refused outright (the host logs `skipping profile
+> bundle` and the Plugins page shows it as incompatible), because the 0.3
+> `BasicCompactionEngine` reads `ctx.sessionProjections` while it is constructed.
+
 ### 2.1 From a local directory (development)
 
 ```bash
@@ -273,28 +278,51 @@ Subagents (`delegationDepth > 0`) do **not** precompute in the background; they 
 - `auto: false` disables background work entirely.
 - Only two methods are overridden; when `@deepseek-ai/dsh-compaction-basic` upgrades, run `npm test` first (it includes a real-Session swap test).
 
+### 7.1 DSH 0.3.0-rc.1 adaptation
+
+0.3 changed three surfaces this plugin touches; `npm test` covers each one:
+
+| Change | Symptom | What this plugin does |
+|---|---|---|
+| `BasicCompactionEngine.static inject` gained `sessionProjections` and the constructor registers a projection | A subclass `static inject` replaces the parent table wholesale, so the engine stops waiting for that service; unless it happens to be mounted first (reordering, hot reload, a slimmer composition) it fails with `Cannot read properties of undefined (reading 'register')` | `BackgroundCompactionEngine.static inject` now lists `sessionProjections` |
+| The model catalog moved from `remote.session.modelCatalog()` to `remote.models.catalog()` (0.2.3-alpha.3) | The settings page always reports "model catalog unavailable" | The client calls `ctx.remote.models.catalog()` and injects `remote.models` instead of `remote.session` |
+| `@deepseek-ai/dsh-session` is no longer a plugin; `Session`/`SessionStore` moved to `@deepseek-ai/dsh-session-store` and a Session is built from `SessionData` | Tests only — the plugin imports neither package at runtime | `test/swap.test.js` builds the Session through `checkSessionLog` + `ArraySessionData` + `Session.fromData` |
+
+`agent/pre-step` also carries `modelSelection` now, which the parent engine uses to compact before a model switch. This plugin ignores the field: behaviour is unchanged, and a held summary is dropped by the existing routed-target rule.
+
 ---
 
 ## 8. Development
 
 ```bash
-npm test          # 116 cases: pure functions + real Cordis context + real-Session swap
+npm test          # 117 cases: pure functions + real Cordis context + real-Session swap
 ```
 
 Highlights:
 
 - `test/spec.test.js` — pins the 200k-window threshold to **68928**
-- `test/swap.test.js` — runs the full swap against a **real `@deepseek-ai/dsh-session` Session** and asserts the model call count does not grow
+- `test/swap.test.js` — runs the full swap against a **real `@deepseek-ai/dsh-session-store` Session** and asserts the model call count does not grow
 - `test/integration.test.js` — real Cordis `Context` with the real `BasicCompactionEngine` superclass
 - `test/settings.test.js` — atomic writes, corrupt-file tolerance, unknown-key preservation
 
-For local development the bare `@deepseek-ai/*` specifiers need a link to the DSH installation:
+The DSH packages the tests import are pinned to `0.3.0-rc.1` in `devDependencies`:
 
-```powershell
-New-Item -ItemType Junction `
-  -Path "node_modules\@deepseek-ai" `
-  -Target "<DSH app>\resources\app\node_modules\@deepseek-ai"
+```bash
+npm install          # installs devDependencies; then npm test
 ```
+
+Do **not** junction `node_modules/@deepseek-ai` to the DSH installation: the 0.3
+desktop build keeps it inside `resources/app.asar`, a path plain Node cannot
+traverse (only Electron's own fs patch can), so `node --test` simply fails to
+resolve the modules.
+
+Those local copies never shadow the running host. DSH's profile resolution
+(`profile-resolution` in `dsh-app-boot`) intercepts bare specifiers for a
+**linked** plugin by walking its ancestor `node_modules` positions and, at the
+first position whose package manifest lists the name in `peerDependencies`,
+resolving straight to the installation's copy. That is why the peer ranges must
+stay correct: they are the resolution contract, and a wrong range does not just
+report a version mismatch, it loses the host's copy.
 
 ### 8.1 Link the package into the profile — never copy it
 
