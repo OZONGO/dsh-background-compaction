@@ -48,6 +48,20 @@ export class HeldStore {
   }
 
   /**
+   * Count tracked entries by state, for diagnostics.
+   * @returns {{total: number, running: number, ready: number}} entry counts.
+   */
+  counts() {
+    let running = 0
+    let ready = 0
+    for (const held of this.#entries.values()) {
+      if (held.state === 'running') running += 1
+      else if (held.state === 'ready') ready += 1
+    }
+    return { total: this.#entries.size, running, ready }
+  }
+
+  /**
    * Track one held summary.
    * @param {string} sessionId - session identity.
    * @param {object} held - held record.
@@ -143,7 +157,12 @@ export function heldInvalidReason(held, context) {
   const endIndex = nodes.indexOf(held.endSeq)
   if (startIndex < 0 || endIndex < 0 || endIndex <= startIndex) return INVALID.RANGE_MISSING
   const tail = tailTokensAfter(context.session, held.endSeq, context.measurement)
-  if (tail > context.spec.thresholdTokens * context.background.tailRatio) return INVALID.TAIL_TOO_LONG
+  // A summary built by the long-turn fallback (`tailMode: 'retain'`) already
+  // carried a verbatim tail at or above the turn cap when it was generated.
+  // Keep it while that tail has not grown; a turn-mode summary keeps the plain
+  // cap because its generation-time tail was within it.
+  const tailCap = Math.max(context.spec.thresholdTokens * context.background.tailRatio, held.tailTokens ?? 0)
+  if (tail > tailCap) return INVALID.TAIL_TOO_LONG
   // Re-derive the span the engine would compact *now*: an intervening
   // compaction may have replaced nodes inside the recorded span, in which case
   // the seqs survive but the derived messages no longer do.

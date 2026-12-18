@@ -65,6 +65,10 @@ export function describeSwap(session, result, held, extras) {
       ? result.summary.reduce((total, block) => total + (typeof block?.text === 'string' ? block.text.length : 0), 0)
       : 0,
     tailTokens: held.tailTokens,
+    // `turn`: the verbatim tail is everything after the latest user message;
+    // `retain`: the long-turn fallback cut inside that turn at the base
+    // engine's retainTokens boundary.
+    tailMode: held?.tailMode ?? 'turn',
     thresholdTokens: extras.thresholdTokens,
     totalTokensBefore: extras.totalTokens,
     messageCount: messages.length,

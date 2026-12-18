@@ -86,6 +86,10 @@ export class BackgroundCompactionSettings {
    */
   get() {
     const settings = this.engine.settingsStore.get()
+    const breakers = []
+    for (const [route, state] of this.engine.breakers) {
+      if (state.failures > 0) breakers.push({ route, failures: state.failures, lastFailureAt: state.lastFailureAt })
+    }
     return {
       settings,
       effective: {
@@ -99,6 +103,12 @@ export class BackgroundCompactionSettings {
         settings: this.engine.settingsStore.file,
       },
       held: this.engine.held.size,
+      diagnostics: {
+        held: this.engine.held.counts(),
+        lastSwap: this.engine.lastSwap ?? null,
+        lastSkip: this.engine.lastSkip ?? null,
+        breakers,
+      },
     }
   }
 

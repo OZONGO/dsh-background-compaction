@@ -162,7 +162,7 @@ test('a failed background call is counted and dropped', async () => {
   const held = engine.startGeneration(agentFor(sessionValue), { start: 1, end: 2, seqs: [1, 2], shadowedTokens: 500, tailTokens: 100 }, 'auto', { thresholdTokens: 1000 })
   await Promise.all([...engine.pending])
   assert.equal(held.state, 'failed')
-  assert.equal(engine.failures, 1)
+  assert.equal(engine.breakers.get('deepseek/deepseek-v4')?.failures, 1)
   assert.equal(engine.held.get(sessionValue.id), undefined)
 })
 
@@ -415,7 +415,7 @@ test('an open breaker probes once its cooldown has elapsed', async () => {
       nodes: sessionValue.surface.nodes.map((seq) => ({ seq, tokens: weights[seq] })),
     })
     engine.lastRequestAt.set(sessionValue.id, Date.now())
-    engine.failures = 2
+    engine.breakers.set('deepseek/deepseek-v4', { failures: 2, lastFailureAt: Date.now() })
     const agent = agentFor(sessionValue)
     const signal = new AbortController().signal
     const next = () => ({ kind: 'enter', messages: [] })
@@ -423,15 +423,180 @@ test('an open breaker probes once its cooldown has elapsed', async () => {
     // it and skips its own pressure path when it equals the last routed header.
     const modelSelection = { provider: 'deepseek', model: 'deepseek-v4' }
 
-    engine.lastFailureAt = Date.now()
     await app.waterfall('agent/pre-step', { agent, signal, modelSelection }, next)
     assert.equal(engine.held.get(sessionValue.id), undefined, 'the breaker is still open')
 
-    engine.lastFailureAt = Date.now() - 5_000
+    engine.breakers.set('deepseek/deepseek-v4', { failures: 2, lastFailureAt: Date.now() - 5_000 })
     await app.waterfall('agent/pre-step', { agent, signal, modelSelection }, next)
     assert.ok(engine.held.get(sessionValue.id) !== undefined, 'the probe starts a generation')
     await Promise.all([...engine.pending])
+    assert.equal(engine.breakers.has('deepseek/deepseek-v4'), false, 'a successful probe closes the breaker')
   })
+})
+
+test('a pressure-time prune that resolves the threshold prevents summarization', async () => {
+  const { app, calls } = application()
+  const engine = new BackgroundCompactionEngine(app, {})
+  const sessionValue = session()
+  const state = { total: 70_000 }
+  app.get('tokenMeter').measure = () => ({
+    totalTokens: state.total,
+    surfaceTokens: state.total,
+    nodes: sessionValue.surface.nodes.map((seq) => ({ seq, tokens: 1 })),
+  })
+  const pruned = []
+  const pruner = {
+    pruneSession(target) {
+      pruned.push(target)
+      state.total = 60_000
+      return { pruned: [{ originalSeq: 2, replacementSeq: 9 }], charsRemoved: 12_000 }
+    },
+  }
+  app.provide('agentPresets', {
+    serviceFor: (_agent, name) => (name === 'toolResultPruner' ? pruner : undefined),
+  })
+  const held = {
+    sessionId: sessionValue.id,
+    startSeq: 1,
+    endSeq: 2,
+    seqs: [1, 2],
+    state: 'ready',
+    fingerprint: 'x',
+    createdAt: Date.now(),
+    abort: new AbortController(),
+  }
+  engine.held.set(sessionValue.id, held)
+  const result = await engine.compactIfNeeded(agentFor(sessionValue), 'pressure', new AbortController().signal)
+  assert.equal(result, null)
+  assert.equal(pruned.length, 1, 'the preset-scoped pruner ran once')
+  assert.equal(pruned[0], sessionValue)
+  assert.equal(engine.held.get(sessionValue.id), undefined, 'a prune that resolved pressure must not be followed by a swap')
+  assert.equal(calls.length, 0, 'no summarization call')
+})
+
+test('a host-plane pruner is used when the composition mounts one', async () => {
+  const { app } = application()
+  const engine = new BackgroundCompactionEngine(app, {})
+  const sessionValue = session()
+  const state = { total: 70_000 }
+  app.get('tokenMeter').measure = () => ({
+    totalTokens: state.total,
+    surfaceTokens: state.total,
+    nodes: sessionValue.surface.nodes.map((seq) => ({ seq, tokens: 1 })),
+  })
+  const pruned = []
+  app.provide('toolResultPruner', {
+    pruneSession(target) {
+      pruned.push(target)
+      state.total = 60_000
+      return { pruned: [{ originalSeq: 2, replacementSeq: 9 }], charsRemoved: 12_000 }
+    },
+  })
+  const result = await engine.compactIfNeeded(agentFor(sessionValue), 'pressure', new AbortController().signal)
+  assert.equal(result, null)
+  assert.equal(pruned.length, 1, 'ctx.get("toolResultPruner") is used before the preset registry')
+})
+
+test('the pruner is not consulted below the threshold', async () => {
+  const { app } = application()
+  const engine = new BackgroundCompactionEngine(app, {})
+  const sessionValue = session()
+  app.get('tokenMeter').measure = () => ({
+    totalTokens: 10_000,
+    surfaceTokens: 10_000,
+    nodes: sessionValue.surface.nodes.map((seq) => ({ seq, tokens: 1 })),
+  })
+  const pruned = []
+  app.provide('agentPresets', {
+    serviceFor: () => ({
+      pruneSession(target) {
+        pruned.push(target)
+        return { pruned: [], charsRemoved: 0 }
+      },
+    }),
+  })
+  const result = await engine.compactIfNeeded(agentFor(sessionValue), 'pressure', new AbortController().signal)
+  assert.equal(result, null)
+  assert.equal(pruned.length, 0, 'below the threshold the pressure gate never prunes')
+})
+
+test('a compaction/prune event discards a held summary whose span contains the pruned node', () => {
+  const { app } = application()
+  const engine = new BackgroundCompactionEngine(app, {})
+  const sessionValue = session()
+  const held = {
+    sessionId: sessionValue.id,
+    startSeq: 1,
+    endSeq: 2,
+    seqs: [1, 2],
+    state: 'ready',
+    fingerprint: 'x',
+    createdAt: Date.now(),
+    abort: new AbortController(),
+  }
+  engine.held.set(sessionValue.id, held)
+  // A prune outside the span leaves the summary valid.
+  app.emit('session/event', sessionValue, {
+    type: 'compaction/prune',
+    data: { shadowedRange: { start: 3, end: 3 }, shadowedSeqs: [3] },
+  })
+  assert.equal(engine.held.get(sessionValue.id), held)
+  // A prune inside the span invalidates it immediately.
+  app.emit('session/event', sessionValue, {
+    type: 'compaction/prune',
+    data: { shadowedRange: { start: 2, end: 2 }, shadowedSeqs: [2] },
+  })
+  assert.equal(engine.held.get(sessionValue.id), undefined)
+
+  // An in-flight generation is aborted by a prune inside its span.
+  const runningSession = session()
+  const controller = new AbortController()
+  engine.held.set(runningSession.id, {
+    sessionId: runningSession.id,
+    startSeq: 1,
+    endSeq: 2,
+    seqs: [1, 2],
+    state: 'running',
+    fingerprint: 'y',
+    createdAt: Date.now(),
+    abort: controller,
+  })
+  app.emit('session/event', runningSession, {
+    type: 'compaction/prune',
+    data: { shadowedRange: { start: 1, end: 1 }, shadowedSeqs: [1] },
+  })
+  assert.equal(controller.signal.aborted, true)
+  assert.equal(engine.held.get(runningSession.id), undefined)
+})
+
+test('the diagnostics snapshot reports held states, the last skip, and open breakers', async () => {
+  const { app } = application()
+  app.provide('typert', { register: () => () => {} })
+  const engine = new BackgroundCompactionEngine(app, { background: { cacheWarmMs: 0 } })
+  await settle()
+  const service = app.get('backgroundCompaction')
+  const sessionValue = session()
+  app.get('tokenMeter').measure = () => ({
+    totalTokens: 10_000,
+    surfaceTokens: 10_000,
+    nodes: sessionValue.surface.nodes.map((seq) => ({ seq, tokens: 1 })),
+  })
+  engine.breakers.set('openai/gpt-x', { failures: 2, lastFailureAt: 1_000 })
+  await app.waterfall(
+    'agent/pre-step',
+    {
+      agent: agentFor(sessionValue),
+      signal: new AbortController().signal,
+      modelSelection: { provider: 'deepseek', model: 'deepseek-v4' },
+    },
+    () => ({ kind: 'enter', messages: [] }),
+  )
+  const snapshot = service.get()
+  assert.deepEqual(snapshot.diagnostics.held, { total: 0, running: 0, ready: 0 })
+  assert.equal(snapshot.diagnostics.lastSkip?.reason, 'below-start-ratio')
+  assert.equal(snapshot.diagnostics.lastSkip?.sessionId, sessionValue.id)
+  assert.deepEqual(snapshot.diagnostics.breakers, [{ route: 'openai/gpt-x', failures: 2, lastFailureAt: 1_000 }])
+  assert.equal(snapshot.diagnostics.lastSwap, null)
 })
 
 test('registers /bcompact when the command service is present', async () => {

@@ -102,10 +102,19 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
   held
   /** Detached background promises, kept only so shutdown can settle them. */
   pending = new Set()
-  /** Consecutive background failures. */
-  failures = 0
-  /** Timestamp of the last background failure, for the half-open breaker. */
-  lastFailureAt = 0
+  /**
+   * Consecutive background failures per summarization route
+   * (`provider/model` → `{failures, lastFailureAt}`).
+   *
+   * The breaker belongs to the route, not the process: a summarization model
+   * that is throttled or down must not silence background compaction for
+   * sessions whose conversation uses a different route.
+   */
+  breakers = new Map()
+  /** Last gate refusal, for diagnostics: `{at, sessionId, reason}`. */
+  lastSkip = undefined
+  /** Last successful swap summary, for diagnostics: `{at, sessionId, origin, range, shadowedTokens, tailTokens}`. */
+  lastSwap = undefined
   /** Last routed-request timestamp per session, for the cold-cache gate. */
   lastRequestAt = new Map()
   /** Cached model capacity per `provider/model`. */
@@ -181,6 +190,10 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
   #applySettings() {
     const settings = this.settingsStore.get()
     const pair = settings.summarizationModel.provider.length > 0 ? settings.summarizationModel : this.baseSummarization
+    const previousKey = `${this.config.summarizationProvider}/${this.config.summarizationModel}`
+    const nextKey = `${pair.provider}/${pair.model}`
+    // A new summarization route has never failed, so its breaker starts closed.
+    if (previousKey !== nextKey) this.breakers.clear()
     this.config = Object.freeze({
       ...this.config,
       summarizationProvider: pair.provider,
@@ -242,6 +255,13 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
         this.#noteCompaction(session, false)
         return
       }
+      if (event.type === 'compaction/prune') {
+        // A tool-result prune replaced a surface node. A held summary whose
+        // span contains that node describes a surface that no longer exists;
+        // discard it now instead of waiting for the swap to notice.
+        this.#notePrune(session, event)
+        return
+      }
       if (event.type === 'session/end-seed') {
         // A constructor-seed boundary proves any open marker belongs to an
         // earlier process lifecycle: the lock is stale, not active.
@@ -299,6 +319,148 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
    */
   #noteCompaction(session, active) {
     this.compactionState.set(session.id, { active, initialized: true })
+  }
+
+  /**
+   * Drop a held summary when a tool-result prune replaced a node inside its span.
+   * @param {object} session - session that emitted the event.
+   * @param {object} event - `compaction/prune` session event.
+   */
+  #notePrune(session, event) {
+    const held = this.held.get(session.id)
+    if (held === undefined) return
+    const shadowed = Array.isArray(event?.data?.shadowedSeqs) ? event.data.shadowedSeqs : []
+    const range = event?.data?.shadowedRange
+    const seqs = shadowed.length > 0 ? shadowed : range === undefined ? [] : [range.start, range.end]
+    if (seqs.length === 0) return
+    const span = held.seqs ?? []
+    if (!seqs.some((seq) => span.includes(seq))) return
+    if (held.state === 'running') held.abort.abort(new Error('tool results pruned'))
+    this.held.delete(session.id)
+    this.ctx.logger.info(`${LOG_PREFIX} discarded summary session=${session.id} reason=pruned-into-span`)
+  }
+
+  /**
+   * Resolve a tool-result pruner visible to one agent.
+   *
+   * The pruner lives on the host plane in some compositions (`dsh-base`) and
+   * inside the agent's isolated preset group in the Web/Desktop composition,
+   * where `dsh-web-app` disables the host-plane row and each preset mounts its
+   * own. Try the plugin's own context first, then the preset registry's
+   * per-agent service lookup.
+   *
+   * @param {object} agent - agent owning the session.
+   * @returns {object | undefined} pruner service, when reachable.
+   */
+  #prunerFor(agent) {
+    try {
+      const local = this.ctx.get('toolResultPruner')
+      if (local !== undefined) return local
+      return this.ctx.get('agentPresets')?.serviceFor?.(agent, 'toolResultPruner')
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Model-free tool-result pruning before any summary at pressure.
+   *
+   * The base engine's pressure path prunes oversized tool results first and
+   * returns without summarizing when the prune alone brings the context back
+   * under the threshold. This engine owns the host-plane pressure path, where
+   * the pruner is normally unreachable, so the same ordering has to be
+   * reproduced here — for both the held-summary swap and the synchronous
+   * fallback.
+   *
+   * @param {object} agent - agent owning the session.
+   * @param {AbortSignal} [signal] - turn cancellation.
+   * @returns {Promise<boolean>} `true` when pruning alone resolved the pressure
+   *   (the caller must not swap or summarize on this step).
+   */
+  async #pruneIfPressure(agent, signal) {
+    if (signal?.aborted === true) return false
+    const session = agent.session
+    if (session === undefined || this.#compactionLocked(session)) return false
+    const target = routedTarget(session)
+    if (target === undefined) return false
+    let spec
+    try {
+      spec = await this.#specFor(session, target, signal)
+    } catch {
+      return false
+    }
+    const before = this.ctx.tokenMeter.measure(session)
+    if (before.totalTokens < spec.thresholdTokens) return false
+    const pruner = this.#prunerFor(agent)
+    if (pruner === undefined) return false
+    let result
+    try {
+      result = pruner.pruneSession(session)
+    } catch (error) {
+      this.ctx.logger.warn(`${LOG_PREFIX} prune failed session=${session.id}: ${error?.message ?? error}; continuing`)
+      return false
+    }
+    const prunedCount = Array.isArray(result?.pruned) ? result.pruned.length : 0
+    if (prunedCount === 0) return false
+    const after = this.ctx.tokenMeter.measure(session)
+    const resolved = after.totalTokens < spec.thresholdTokens
+    this.ctx.logger.info(
+      `${LOG_PREFIX} pruned session=${session.id} count=${prunedCount} removedChars=${result?.charsRemoved ?? 0} before=${before.totalTokens} after=${after.totalTokens} threshold=${spec.thresholdTokens} resolved=${resolved}`,
+    )
+    if (!resolved) return false
+    const held = this.held.get(session.id)
+    if (held !== undefined) {
+      // Prune resolved the pressure on its own. A held summary is either
+      // already invalidated by the pruned nodes or would swap in a summary
+      // the prune made unnecessary; either way it must not commit.
+      if (held.state === 'running') held.abort.abort(new Error('tool results pruned'))
+      this.held.delete(session.id)
+      this.ctx.logger.info(`${LOG_PREFIX} discarded summary session=${session.id} reason=pruned-below-threshold`)
+    }
+    return true
+  }
+
+  /**
+   * Breaker identity for one background attempt: the summarization route in
+   * force. An explicit `summarizationProvider`/`summarizationModel` pair wins;
+   * otherwise the route recorded on the session's latest request header.
+   * @param {{provider: string, model: string} | undefined} target - routed target.
+   * @returns {string | undefined} `provider/model` identity.
+   */
+  #breakerKey(target) {
+    const provider = this.config.summarizationProvider
+    const model = this.config.summarizationModel
+    if (provider.length > 0 && model.length > 0) return `${provider}/${model}`
+    if (target === undefined) return undefined
+    return `${target.provider}/${target.model}`
+  }
+
+  /**
+   * Breaker state for one route.
+   * @param {string | undefined} key - breaker key.
+   * @returns {{failures: number, lastFailureAt: number}} state.
+   */
+  #breakerOf(key) {
+    return (key === undefined ? undefined : this.breakers.get(key)) ?? { failures: 0, lastFailureAt: 0 }
+  }
+
+  /**
+   * Close the breaker for one route.
+   * @param {string | undefined} key - breaker key.
+   */
+  #resetBreaker(key) {
+    if (key !== undefined) this.breakers.delete(key)
+  }
+
+  /**
+   * Count one failure for one route.
+   * @param {string | undefined} key - breaker key.
+   * @returns {{failures: number, lastFailureAt: number}} updated state.
+   */
+  #noteFailure(key) {
+    const state = { failures: this.#breakerOf(key).failures + 1, lastFailureAt: Date.now() }
+    if (key !== undefined) this.breakers.set(key, state)
+    return state
   }
 
   /**
@@ -369,15 +531,8 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
   #noteSkip(sessionId, reason) {
     if (this.skipReasons.get(sessionId) === reason) return
     this.skipReasons.set(sessionId, reason)
+    this.lastSkip = { at: Date.now(), sessionId, reason }
     this.ctx.logger.info(`${LOG_PREFIX} skip session=${sessionId} reason=${reason}`)
-  }
-
-  /**
-   * Age of the last background failure, for the half-open breaker.
-   * @returns {number} milliseconds, or `Infinity` when nothing ever failed.
-   */
-  #failureAgeMs() {
-    return this.lastFailureAt === 0 ? Number.POSITIVE_INFINITY : Date.now() - this.lastFailureAt
   }
 
   /**
@@ -389,8 +544,14 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
     const session = agent.session
     const held = this.held.get(session.id)
     if (held !== undefined && held.state === 'ready') {
-      const outcome = await this.#swap(agent, held, signal)
-      if (outcome.ok) return
+      // Same pressure ordering as `compactIfNeeded`: at the threshold a
+      // model-free prune goes first and, if it resolves the pressure, the
+      // held summary is not swapped.
+      const resolvedByPrune = await this.#pruneIfPressure(agent, signal)
+      if (!resolvedByPrune) {
+        const outcome = await this.#swap(agent, held, signal)
+        if (outcome.ok) return
+      }
     }
     if (!this.config.auto) return
     await this.#maybeStart(agent, signal)
@@ -440,13 +601,20 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
     try {
       const result = await this.compactRegion(held.startSeq, held.endSeq, agent, signal)
       this.held.delete(session.id)
-      this.failures = 0
-      this.lastFailureAt = 0
+      this.#resetBreaker(held.breakerKey)
       const snapshot = describeSwap(session, result, held, {
         origin: held.origin,
         thresholdTokens: spec.thresholdTokens,
         totalTokens: measurement.totalTokens,
       })
+      this.lastSwap = {
+        at: snapshot.at,
+        sessionId: snapshot.sessionId,
+        origin: snapshot.origin,
+        range: snapshot.range,
+        shadowedTokens: snapshot.shadowedTokens,
+        tailTokens: snapshot.tailTokens,
+      }
       const written = await writeSwapSnapshot(this.stateDirectory, snapshot)
       this.ctx.logger.info(
         `${LOG_PREFIX} swap hit session=${session.id} origin=${held.origin} range=${result.shadowedRange.start}-${result.shadowedRange.end} shadowed=~${result.shadowedTokenCount}t modelCalls=0` +
@@ -479,14 +647,16 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
   async #maybeStart(agent, signal) {
     const session = agent.session
     const target = routedTarget(session)
+    const breakerKey = this.#breakerKey(target)
+    const breaker = this.#breakerOf(breakerKey)
     const blocked = decideBackgroundPreconditions({
       delegationDepth: delegationDepthOf(agent),
       auto: this.config.auto,
       heldState: this.held.get(session.id)?.state,
       locked: this.#compactionLocked(session),
-      failures: this.failures,
+      failures: breaker.failures,
       maxFailures: this.maxFailures,
-      failureAgeMs: this.#failureAgeMs(),
+      failureAgeMs: breaker.lastFailureAt === 0 ? Number.POSITIVE_INFINITY : Date.now() - breaker.lastFailureAt,
       failureCooldownMs: this.background.failureCooldownMs,
       hasTarget: target !== undefined,
     })
@@ -517,8 +687,14 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
       cacheWarmMs: this.background.cacheWarmMs,
     }
     // Pressure and cache gates need no span: most steps sit far below the start
-    // ratio, and this runs inside the pre-step waterfall.
-    if (decidePressureStart({ ...gate, hasRange: true }) !== null) return
+    // ratio, and this runs inside the pre-step waterfall. The refusal is kept
+    // for diagnostics but not logged — a session idling below the start ratio
+    // would otherwise log once per state change for no reason.
+    const quick = decidePressureStart({ ...gate, hasRange: true })
+    if (quick !== null) {
+      this.lastSkip = { at: Date.now(), sessionId: session.id, reason: quick }
+      return
+    }
     const range = selectRange(session, measurement, spec, this.background)
     const reason = decidePressureStart({ ...gate, hasRange: !('skip' in range) })
     if (reason !== null) {
@@ -543,17 +719,20 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
   startGeneration(agent, range, origin, spec) {
     const session = agent.session
     const input = buildSummarizationInput(session, range.seqs)
+    const target = routedTarget(session)
     const held = {
       sessionId: session.id,
       startSeq: range.start,
       endSeq: range.end,
       seqs: range.seqs,
       fingerprint: fingerprint(input),
-      target: routedTarget(session),
+      target,
+      breakerKey: this.#breakerKey(target),
       headSeq: session.surface.nodes[0],
       result: undefined,
       createdAt: Date.now(),
       tailTokens: range.tailTokens,
+      tailMode: range.tailMode ?? 'turn',
       shadowedTokens: range.shadowedTokens,
       state: 'running',
       origin,
@@ -562,7 +741,7 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
     this.held.set(session.id, held)
     this.skipReasons.delete(session.id)
     this.ctx.logger.info(
-      `${LOG_PREFIX} started session=${session.id} origin=${origin} range=${held.startSeq}-${held.endSeq} shadowed=~${range.shadowedTokens}t tail=~${range.tailTokens}t threshold=${spec.thresholdTokens} fp=${shortFingerprint(held.fingerprint)}`,
+      `${LOG_PREFIX} started session=${session.id} origin=${origin} mode=${held.tailMode} range=${held.startSeq}-${held.endSeq} shadowed=~${range.shadowedTokens}t tail=~${range.tailTokens}t threshold=${spec.thresholdTokens} fp=${shortFingerprint(held.fingerprint)}`,
     )
     const promise = BasicCompactionEngine.prototype.summarize
       .call(this, input, agent, held.abort.signal)
@@ -572,8 +751,7 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
         held.state = 'ready'
         // A completed generation proves the route works, so the breaker closes
         // here rather than only on a successful swap.
-        this.failures = 0
-        this.lastFailureAt = 0
+        this.#resetBreaker(held.breakerKey)
         this.ctx.logger.info(
           `${LOG_PREFIX} held ready session=${session.id} origin=${origin} ms=${Date.now() - held.createdAt} usage=${JSON.stringify(result.usage ?? null)}`,
         )
@@ -582,10 +760,9 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
         if (this.held.get(session.id) !== held) return
         held.state = 'failed'
         this.held.delete(session.id)
-        this.failures += 1
-        this.lastFailureAt = Date.now()
+        const state = this.#noteFailure(held.breakerKey)
         this.ctx.logger.warn(
-          `${LOG_PREFIX} held failed session=${session.id} origin=${origin} failures=${this.failures}/${this.maxFailures}: ${error?.message ?? error}`,
+          `${LOG_PREFIX} held failed session=${session.id} origin=${origin} route=${held.breakerKey ?? 'unknown'} failures=${state.failures}/${this.maxFailures}: ${error?.message ?? error}`,
         )
       })
     this.pending.add(promise)
@@ -633,10 +810,13 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
   }
 
   /**
-   * Prefer a held summary on the pressure path.
+   * Prefer a held summary on the pressure path, after the model-free prune.
    *
    * The base engine calls this from its own `agent/pre-step` hook, i.e. inside
    * an open turn, which is exactly where `compactRegion` is allowed to run.
+   * At the threshold a tool-result prune runs first (the same ordering as the
+   * base engine's `compactPressure`): when pruning alone resolves the pressure
+   * no summary is swapped and no synchronous summarization runs.
    *
    * @param {object} agent - agent owning the session.
    * @param {'pressure'|'context-overflow'} trigger - compaction trigger.
@@ -645,6 +825,7 @@ export class BackgroundCompactionEngine extends BasicCompactionEngine {
    */
   async compactIfNeeded(agent, trigger, signal) {
     if (trigger === 'pressure') {
+      if (await this.#pruneIfPressure(agent, signal)) return null
       const held = this.held.get(agent.session.id)
       if (held?.state === 'ready') {
         const outcome = await this.#swap(agent, held, signal)

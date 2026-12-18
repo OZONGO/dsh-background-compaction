@@ -113,6 +113,15 @@ test('a tail that grew past the cap invalidates the summary', () => {
   assert.equal(check(makeHeld(s), s, { measurement }), INVALID.TAIL_TOO_LONG)
 })
 
+test('a summary built with a larger retained tail keeps it until it grows', () => {
+  const s = session()
+  const held = makeHeld(s, { tailTokens: 800, tailMode: 'retain' })
+  const atGeneration = measure(s, (seq) => (seq === 3 ? 800 : 100))
+  assert.equal(check(held, s, { measurement: atGeneration }), null)
+  const grown = measure(s, (seq) => (seq === 3 ? 801 : 100))
+  assert.equal(check(held, s, { measurement: grown }), INVALID.TAIL_TOO_LONG)
+})
+
 test('an expired summary is invalid', () => {
   const s = session()
   assert.equal(check(makeHeld(s), s, { now: Date.now() + 900_001 }), INVALID.EXPIRED)
@@ -143,6 +152,14 @@ test('store tracks, finds, and drops entries', () => {
   assert.equal(store.findByFingerprint('s1', 'zzz'), undefined)
   store.delete('s1')
   assert.equal(store.get('s1'), undefined)
+})
+
+test('store counts running and ready entries', () => {
+  const store = new HeldStore({ maxSessions: 4 })
+  store.set('a', { state: 'running', createdAt: 1, abort: new AbortController() })
+  store.set('b', { state: 'ready', createdAt: 2, abort: new AbortController() })
+  store.set('c', { state: 'ready', createdAt: 3, abort: new AbortController() })
+  assert.deepEqual(store.counts(), { total: 3, running: 1, ready: 2 })
 })
 
 test('store evicts the oldest non-running entry', () => {

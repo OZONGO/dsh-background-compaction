@@ -225,3 +225,133 @@ test('the swap refuses a span whose summary no longer matches', async () => {
   await engine.compactRegion(range.start, range.end, agent)
   assert.equal(calls.length, 2, 'a stale held falls back to a real summarization call')
 })
+
+test('a ready summary is still swapped on a model-switch step', async () => {
+  // Pinned behaviour, not an aspiration: during `agent/pre-step` the session's
+  // logged request header is still the previous route (the switch travels as
+  // `modelSelection`), so `routedTarget(session)` equals the held summary's
+  // target and the swap commits. A held summary is only dropped by the
+  // routed-target rule once the logged route has actually moved.
+  const session = buildSession()
+  const calls = []
+  const app = application(calls)
+  const engine = new BackgroundCompactionEngine(app, {})
+  const agent = { session, options: { provider: 'deepseek', model: 'm' } }
+  const spec = { thresholdTokens: 3000, retainTokens: 200 }
+  const background = { tailRatio: 0.9, minShadowedRatio: 0.1 }
+  const range = selectRange(session, engine.ctx.tokenMeter.measure(session), spec, background)
+  engine.startGeneration(agent, range, 'auto', spec)
+  await Promise.all([...engine.pending])
+  assert.equal(calls.length, 1, 'one background call')
+
+  const decision = await app.waterfall(
+    'agent/pre-step',
+    {
+      agent,
+      signal: new AbortController().signal,
+      modelSelection: { provider: 'deepseek', model: 'm2' },
+    },
+    () => ({ kind: 'enter', messages: [] }),
+  )
+  assert.equal(decision.kind, 'enter')
+  assert.equal(calls.length, 1, 'the swap reused the held summary; no new model call')
+  assert.equal(engine.held.get(session.id), undefined)
+  assert.ok(
+    session.snapshotEvents().some((event) => event.type === 'compaction/summary'),
+    'the held summary was committed',
+  )
+  assert.deepEqual(session.deriveMessages().map((message) => message.role), ['system', 'user', 'user'])
+})
+
+test('a prune that resolves the threshold prevents the swap at the next step', async () => {
+  const session = buildSession()
+  const calls = []
+  const app = application(calls)
+  const state = { total: 80_000 }
+  app.get('tokenMeter').measure = (target) => ({
+    totalTokens: state.total,
+    surfaceTokens: state.total,
+    nodes: target.surface.nodes.map((seq) => ({ seq, tokens: 1000, heuristicTokens: 1000 })),
+  })
+  const pruned = []
+  app.provide('agentPresets', {
+    serviceFor: (_agent, name) =>
+      name === 'toolResultPruner'
+        ? {
+            pruneSession(target) {
+              pruned.push(target)
+              state.total = 30_000
+              return { pruned: [{ originalSeq: 5, replacementSeq: 99 }], charsRemoved: 1000 }
+            },
+          }
+        : undefined,
+  })
+  const engine = new BackgroundCompactionEngine(app, {})
+  const agent = { session, options: { provider: 'deepseek', model: 'm' } }
+  const spec = { thresholdTokens: 3000, retainTokens: 200 }
+  const background = { tailRatio: 0.9, minShadowedRatio: 0.1 }
+  const range = selectRange(session, engine.ctx.tokenMeter.measure(session), spec, background)
+  engine.startGeneration(agent, range, 'auto', spec)
+  await Promise.all([...engine.pending])
+  assert.equal(engine.held.get(session.id)?.state, 'ready')
+
+  await app.waterfall(
+    'agent/pre-step',
+    { agent, signal: new AbortController().signal, modelSelection: { provider: 'deepseek', model: 'm' } },
+    () => ({ kind: 'enter', messages: [] }),
+  )
+  assert.equal(pruned.length, 1, 'the preset-scoped pruner ran at pressure')
+  assert.equal(engine.held.get(session.id), undefined, 'the held summary was dropped')
+  assert.equal(calls.length, 1, 'no summary model call')
+  assert.equal(
+    session.snapshotEvents().some((event) => event.type === 'compaction/summary'),
+    false,
+    'no compaction was committed',
+  )
+  assert.equal(session.surface.nodes.length, 4, 'the surface was left to the prune')
+})
+
+test('a prune that leaves the context over the threshold still lets the swap commit', async () => {
+  const session = buildSession()
+  const calls = []
+  const app = application(calls)
+  const state = { total: 80_000 }
+  app.get('tokenMeter').measure = (target) => ({
+    totalTokens: state.total,
+    surfaceTokens: state.total,
+    nodes: target.surface.nodes.map((seq) => ({ seq, tokens: 1000, heuristicTokens: 1000 })),
+  })
+  const pruned = []
+  app.provide('agentPresets', {
+    serviceFor: (_agent, name) =>
+      name === 'toolResultPruner'
+        ? {
+            pruneSession(target) {
+              pruned.push(target)
+              state.total = 70_000
+              return { pruned: [{ originalSeq: 2, replacementSeq: 99 }], charsRemoved: 1000 }
+            },
+          }
+        : undefined,
+  })
+  const engine = new BackgroundCompactionEngine(app, {})
+  const agent = { session, options: { provider: 'deepseek', model: 'm' } }
+  const spec = { thresholdTokens: 3000, retainTokens: 200 }
+  const background = { tailRatio: 0.9, minShadowedRatio: 0.1 }
+  const range = selectRange(session, engine.ctx.tokenMeter.measure(session), spec, background)
+  engine.startGeneration(agent, range, 'auto', spec)
+  await Promise.all([...engine.pending])
+
+  await app.waterfall(
+    'agent/pre-step',
+    { agent, signal: new AbortController().signal, modelSelection: { provider: 'deepseek', model: 'm' } },
+    () => ({ kind: 'enter', messages: [] }),
+  )
+  assert.equal(pruned.length, 1, 'the prune ran first')
+  assert.equal(calls.length, 1, 'the swap still cost no model call')
+  assert.ok(
+    session.snapshotEvents().some((event) => event.type === 'compaction/summary'),
+    'the held summary was committed after the prune left the context over the threshold',
+  )
+  assert.equal(session.surface.nodes.length, 3, 'system + checkpoint + retained tail')
+})

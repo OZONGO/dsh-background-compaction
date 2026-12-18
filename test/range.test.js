@@ -12,7 +12,7 @@ import { toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-a
 import { events, makeSession, measure } from './helpers.js'
 
 const background = { tailRatio: 0.5, minShadowedRatio: 0.1 }
-const spec = { thresholdTokens: 1000 }
+const spec = { thresholdTokens: 1000, retainTokens: 300 }
 
 /**
  * Token weight per event type, so a test can make one turn expensive.
@@ -120,7 +120,7 @@ test('refuses a surface without a user message', () => {
   assert.equal(selectRange(session, measure(session, tokens()), spec, background).skip, RANGE_SKIP.NO_USER)
 })
 
-test('refuses when the verbatim tail is too expensive', () => {
+test('falls back to the retainTokens cut when the verbatim tail exceeds the cap', () => {
   const session = makeSession({
     events: [
       events.system(0, 'sys'),
@@ -130,7 +130,77 @@ test('refuses when the verbatim tail is too expensive', () => {
     ],
   })
   const range = selectRange(session, measure(session, tokens({ 3: 900 })), spec, background)
+  assert.equal(range.skip, undefined)
+  assert.equal(range.tailMode, 'retain')
+  assert.equal(range.end, 2)
+  assert.equal(range.tailTokens, 900)
+  assert.equal(range.shadowedTokens, 200)
+  assert.deepEqual(range.seqs, [1, 2])
+})
+
+test('refuses when the verbatim tail exceeds the cap and no retainTokens budget exists', () => {
+  const session = makeSession({
+    events: [
+      events.system(0, 'sys'),
+      events.user(1, 'turn 1'),
+      events.assistant(2, 'answer 1'),
+      events.user(3, 'turn 2'),
+    ],
+  })
+  const range = selectRange(session, measure(session, tokens({ 3: 900 })), { thresholdTokens: 1000 }, background)
   assert.equal(range.skip, RANGE_SKIP.TAIL_TOO_LONG)
+})
+
+test('cuts inside a long turn at the fallback boundary without splitting a tool pair', () => {
+  const session = makeSession({
+    events: [
+      events.system(0, 'sys'),
+      events.user(1, 'older prompt'),
+      events.assistant(2, 'older answer'),
+      events.user(3, 'long task'),
+      events.assistant(4, 'working', 1),
+      events.toolResult(5, 'call-4-0'),
+      events.assistant(6, 'still working', 1),
+      events.toolResult(7, 'call-6-0'),
+    ],
+  })
+  // The whole current turn is 2050 tokens: above the 1000-token tail cap.
+  const weights = { 0: 50, 1: 50, 2: 100, 3: 50, 4: 100, 5: 900, 6: 100, 7: 900 }
+  const longSpec = { thresholdTokens: 2000, retainTokens: 500 }
+  const range = selectRange(session, measure(session, tokens(weights)), longSpec, background)
+  assert.equal(range.tailMode, 'retain')
+  assert.equal(range.start, 1)
+  assert.equal(range.end, 5)
+  assert.deepEqual(range.seqs, [1, 2, 3, 4, 5])
+  assert.equal(range.tailTokens, 1000, 'the retained suffix ends at a balanced cut')
+  assert.equal(range.shadowedTokens, 1200)
+  assert.equal(toolPairingBalancedAfter(session, range.end), true)
+  assert.equal(toolPairingBalancedBefore(session, range.start), true)
+})
+
+test('reports too-small when the fallback leaves no useful span', () => {
+  const session = makeSession({
+    events: [
+      events.system(0, 'sys'),
+      events.user(1, 'older prompt'),
+      events.assistant(2, 'older answer'),
+      events.user(3, 'long task'),
+      events.assistant(4, 'working', 1),
+      events.toolResult(5, 'call-4-0'),
+    ],
+  })
+  const weights = { 0: 0, 1: 10, 2: 10, 3: 10, 4: 1500, 5: 1500 }
+  const longSpec = { thresholdTokens: 2000, retainTokens: 500 }
+  const range = selectRange(session, measure(session, tokens(weights)), longSpec, background)
+  assert.equal(range.skip, RANGE_SKIP.TOO_SMALL)
+})
+
+test('the turn-mode cut reports tailMode turn', () => {
+  const session = makeSession({
+    events: [events.system(0, 'sys'), events.user(1, 'turn 1'), events.assistant(2, 'answer 1'), events.user(3, 'turn 2')],
+  })
+  const range = selectRange(session, measure(session, tokens()), spec, background)
+  assert.equal(range.tailMode, 'turn')
 })
 
 test('refuses when the summarized span is too small', () => {

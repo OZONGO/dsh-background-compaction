@@ -7,6 +7,13 @@
  * naturally tool-pairing balanced, and it is stable regardless of whether
  * generation starts at a step boundary or in the middle of a turn.
  *
+ * When that whole turn is larger than the verbatim tail cap (`tailRatio ×
+ * thresholdTokens`) the selection does not give up: it falls back to the base
+ * engine's retention rule and cuts inside the long turn at the last balanced
+ * point that keeps a `retainTokens` suffix. A multi-step agent turn can exceed
+ * the cap on its own; skipping there would disable precomputation for the rest
+ * of the turn and leave only synchronous compaction.
+ *
  * @module dsh-background-compaction/range
  */
 
@@ -47,16 +54,44 @@ function sumTokens(seqs, tokens) {
 }
 
 /**
+ * Cut point for the long-turn fallback: the smallest balanced suffix whose
+ * priced tokens reach `retainTokens`, mirroring `selectCompactableRange` in
+ * `@deepseek-ai/dsh-compaction-basic`.
+ *
+ * @param {object} session - session owning the surface.
+ * @param {readonly number[]} nodes - surface seqs.
+ * @param {number} firstIndex - first compactable surface index.
+ * @param {Map<number, number>} tokens - seq → tokens.
+ * @param {number | undefined} retainTokens - minimum retained tail budget; an
+ *   absent or invalid value disables the fallback.
+ * @returns {number | null} inclusive end index of the compacted span, or `null`.
+ */
+function retainCutIndex(session, nodes, firstIndex, tokens, retainTokens) {
+  if (!Number.isFinite(retainTokens) || retainTokens < 0) return null
+  let accumulated = 0
+  let keepFromIdx = nodes.length
+  for (let index = nodes.length - 1; index >= firstIndex; index -= 1) {
+    accumulated += tokens.get(nodes[index]) ?? 0
+    keepFromIdx = index
+    if (accumulated >= retainTokens) break
+  }
+  if (keepFromIdx <= firstIndex) return null
+  while (keepFromIdx > firstIndex && !toolPairingBalancedBefore(session, nodes[keepFromIdx])) keepFromIdx -= 1
+  if (keepFromIdx <= firstIndex) return null
+  return keepFromIdx - 1
+}
+
+/**
  * Select an inclusive surface span to summarize in the background.
  *
  * @param {object} session - session owning the surface.
  * @param {object} measurement - measured token counts.
- * @param {{thresholdTokens: number}} spec - resolved token budgets.
+ * @param {{thresholdTokens: number, retainTokens?: number}} spec - resolved token budgets.
  * @param {{tailRatio: number, minShadowedRatio: number}} background - background policy.
  * @param {{minShadowedTokens?: number}} [options] - override the usefulness floor; a manual
  *   `/bcompact` uses an absolute floor instead of the threshold-relative one, because the user
  *   asked for a compaction of whatever history exists.
- * @returns {{start: number, end: number, seqs: number[], shadowedTokens: number, tailTokens: number} | {skip: string}} range or a skip reason.
+ * @returns {{start: number, end: number, seqs: number[], shadowedTokens: number, tailTokens: number, tailMode: 'turn'|'retain'} | {skip: string}} range or a skip reason.
  */
 export function selectRange(session, measurement, spec, background, options = {}) {
   const nodes = session.surface.nodes
@@ -78,21 +113,29 @@ export function selectRange(session, measurement, spec, background, options = {}
   // summarize, which is "history is too short", not "no safe cut point".
   if (lastUserIndex <= firstIndex) return { skip: RANGE_SKIP.TOO_SMALL }
 
+  const tokens = tokenIndex(measurement)
+  const tailCap = spec.thresholdTokens * background.tailRatio
+
   let endIndex = lastUserIndex - 1
   while (endIndex >= firstIndex && !toolPairingBalancedAfter(session, nodes[endIndex])) endIndex -= 1
   if (endIndex < firstIndex) return { skip: RANGE_SKIP.UNBALANCED }
+
+  let tailMode = 'turn'
+  let tailTokens = sumTokens(nodes.slice(endIndex + 1), tokens)
+  if (tailTokens > tailCap) {
+    const retained = retainCutIndex(session, nodes, firstIndex, tokens, spec.retainTokens)
+    if (retained === null) return { skip: RANGE_SKIP.TAIL_TOO_LONG }
+    endIndex = retained
+    tailMode = 'retain'
+    tailTokens = sumTokens(nodes.slice(endIndex + 1), tokens)
+  }
 
   let startIndex = firstIndex
   while (startIndex < endIndex && !toolPairingBalancedBefore(session, nodes[startIndex])) startIndex += 1
   if (startIndex >= endIndex) return { skip: RANGE_SKIP.UNBALANCED }
 
-  const tokens = tokenIndex(measurement)
-  const tailSeqs = nodes.slice(endIndex + 1)
   const shadowedSeqs = nodes.slice(startIndex, endIndex + 1)
-  const tailTokens = sumTokens(tailSeqs, tokens)
   const shadowedTokens = sumTokens(shadowedSeqs, tokens)
-
-  if (tailTokens > spec.thresholdTokens * background.tailRatio) return { skip: RANGE_SKIP.TAIL_TOO_LONG }
   const floor =
     options.minShadowedTokens === undefined
       ? spec.thresholdTokens * background.minShadowedRatio
@@ -105,6 +148,7 @@ export function selectRange(session, measurement, spec, background, options = {}
     seqs: [...shadowedSeqs],
     shadowedTokens,
     tailTokens,
+    tailMode,
   }
 }
 

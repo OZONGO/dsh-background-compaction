@@ -4,191 +4,179 @@
 [![license](https://img.shields.io/npm/l/dsh-background-compaction.svg)](LICENSE)
 ![DSH](https://img.shields.io/badge/DSH-0.3.0--rc.1%2B-4d6bfe)
 
-Background context compaction for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的**后台上下文压缩**插件。
 
-DSH compacts when the context is already tight, and it does it **synchronously**: the
-turn stops while the model writes the summary. This plugin moves that work earlier.
-It starts summarizing at a fraction of the compaction threshold, keeps the finished
-summary in memory, and swaps it in at the next step boundary with **zero model
-calls**. Nobody waits for a summary again.
+DSH 是等上下文已经很紧张时才压缩，而且是**同步**的：模型在写摘要，这一轮就停在那里。
+本插件把这件活提前做——在压缩阈值的一个比例处就开始总结，把结果留在内存里，等下一个
+step 边界用**零次模型调用**换进去。用户不用再等摘要。
 
-English · [中文](README.zh.md)
+中文 | [English](README.en.md)
 
 ---
 
-## Why
+## 为什么
 
-The slow part of compaction is not the input — the conversation prefix is already in
-the provider's KV cache. It is the **output**: a handoff summary is hundreds of
-tokens generated one at a time, in the middle of a turn the user is waiting on.
+压缩慢的不是输入——对话前缀本来就在提供方的 KV 缓存里。慢的是**输出**：交接摘要动辄
+几百 token，一个字一个字生成，而生成期间用户就卡在那一轮里。
 
-So the only real fix is to move the generation into a window where nobody is
-waiting. That is what this plugin does:
+所以唯一有效的办法是把生成挪到没人等的窗口里。这就是本插件做的事：
 
 ```
-turn N-1   context crosses 85% of the compaction threshold
-           └─ plugin: start a detached summarization of
-                      [first compactable node .. end of the previous turn]
-                      (nothing is appended, nothing is locked, the user keeps working)
+第 N-1 轮  上下文越过压缩阈值的 85%
+           └─ 插件：起一个游离任务，总结
+                      [首个可压缩节点 .. 上一轮结束]
+                      （不写日志、不持锁，用户继续用）
 
-turn N     the summary is ready
-           └─ plugin at agent/pre-step:
+第 N 轮    摘要已就绪
+           └─ 插件在 agent/pre-step：
                 compaction/start
-                summarize() -> returns the held result        (0 model calls)
-                compaction/summary + user/message (replace)
-                compaction/end                                (milliseconds)
-              request = system + checkpoint + previous turn + this turn
+                summarize() -> 直接返回 held 结果          （0 次模型调用）
+                compaction/summary + user/message（替换）
+                compaction/end                            （毫秒级）
+              本轮请求 = system + 摘要 + 上一轮原文 + 本轮消息
 ```
 
-What the model sees after the swap is **the summary plus the previous turn verbatim**,
-so the thread of work survives without re-reading the whole history.
+换入之后模型看到的是**摘要 + 上一整轮原文**，工作线索不会断，也不用重读全部历史。
 
-## Requirements
+## 环境要求
 
 | | |
 |---|---|
-| DSH | `0.3.0-rc.1` or a later `0.3.x` (declared as `engines.dsh`) |
-| Node.js | `>= 22.12.0` (the DSH build itself may require more) |
-| Profile | Desktop or Web. The plugin needs the host plane and the `settings.section` slot |
+| DSH | `0.3.0-rc.1` 或更高的 `0.3.x`（写在 `engines.dsh` 里） |
+| Node.js | `>= 22.12.0`（DSH 本体可能要求更高） |
+| Profile | 桌面版或 Web 版；插件需要宿主平面和 `settings.section` 插槽 |
 
-The DSH requirement is enforced by the host: on an older release the bundle is
-skipped with `skipping profile bundle "dsh-background-compaction"` and the Plugins
-page shows it as incompatible.
+DSH 版本由宿主把关：低版本会打出 `skipping profile bundle "dsh-background-compaction"`，
+插件页把它标为不兼容。
 
-## Install
+## 安装
 
-Install into a **profile**, not into the DSH installation.
+装进 **profile**，不要装进 DSH 安装目录。
 
 ```bash
-cd ~/.dsh/profiles/desktop          # or whichever profile you use
-pnpm add dsh-background-compaction@0.2.0
+cd ~/.dsh/profiles/desktop          # 或你在用的 profile
+pnpm add dsh-background-compaction@0.3.0
 ```
 
-Then register the bundle and restart DSH:
+然后注册 bundle 并重启 DSH：
 
 ```json
 {
   "dsh": { "profile": { "bundles": ["…", "dsh-background-compaction"] } },
-  "dependencies": { "dsh-background-compaction": "0.2.0" }
+  "dependencies": { "dsh-background-compaction": "0.3.0" }
 }
 ```
 
-Restart is required: host code is not hot-reloaded.
+必须重启：宿主代码不支持热加载。
 
-To work on the plugin from a checkout, use a real link instead of a copy:
+如果要从本地检出改代码，用真正的链接而不是拷贝：
 
 ```bash
 pnpm add file:E:/AI/workspace/dsh-plugin/dsh-background-compaction
 ```
 
-### Confirm it loaded
+### 确认加载
 
-The host log must contain:
+宿主日志里必须有：
 
 ```
 background-compaction: engine ready (auto=true, startRatio=0.85, maxFailures=2, state=…)
 ```
 
-and **Settings → Background compaction** must show a page whose footer reads
-`build b9`. That stamp is the only way to tell which client bundle the renderer
-actually loaded; Electron keeps the previous one until the window reloads.
+并且 **设置 → 后台压缩** 页面底部的 `build b10` 要能对上。这个戳是唯一能判断渲染进程
+到底加载了哪一版客户端 bundle 的手段——Electron 会一直沿用旧的，直到窗口重载。
 
-## Use
+## 使用
 
-### Automatic
+### 自动
 
-Nothing to do. Once the context reaches `thresholdTokens × autoTriggerRatio`
-(default `0.85`) the plugin starts a background summarization. The next turn after
-the summary is ready commits it.
+什么都不用做。上下文到达 `thresholdTokens × autoTriggerRatio`（默认 `0.85`）时插件
+开始后台总结；摘要就绪后的下一步把它提交进去。
 
-### `/bcompact [message]`
+### `/bcompact [消息]`
 
-| Input | Behaviour |
+| 输入 | 行为 |
 |---|---|
-| `/bcompact keep going on the login page` | starts background compaction and sends the text as a normal user message **immediately**; the turn after that one uses the summary |
-| `/bcompact` | starts compaction only, produces no turn |
+| `/bcompact 继续改登录页` | 起后台压缩，同时把这段文字作为普通用户消息**立即**发出；它**之后**的那一轮才用摘要 |
+| `/bcompact` | 只起压缩，不产生回合 |
 
-A command handler runs outside any turn, so it cannot call `compactRegion` (which
-requires an open turn). It therefore starts the detached summary and hands the
-trailing text back with `agent.followup(...)` — the same mechanism `/plan <text>`
-uses. If a summary is already ready, `/bcompact` reports that instead of starting
-another.
+命令处理器跑在回合之外，因此不能调用 `compactRegion`（它要求 open turn）。所以它做两件事：
+起游离总结任务 + 用 `agent.followup(...)` 把尾随文字交回 agent——和 `/plan <text>` 同一套
+机制。如果摘要已经就绪，`/bcompact` 只报告这件事，不会再起一个。
 
-Manual compaction has a much lower usefulness floor than the automatic path:
-`/bcompact` accepts a span down to **512 tokens**, while the automatic path
-requires at least `thresholdTokens × minShadowedRatio` (about 6.9k tokens on a
-200k window), because compacting a tiny span automatically is pure waste.
+手动路径的有用性下限比自动路径低得多：`/bcompact` 接受低到 **512 token** 的区间，而自动
+路径要求至少 `thresholdTokens × minShadowedRatio`（200k 窗口约 6.9k token），因为自动压一个
+很小的区间纯属浪费。
 
-### Settings page
+### 设置页
 
-**Settings → Background compaction** — three fields, applied live, no restart:
+**设置 → 后台压缩**，三项，改完立即生效，不用重启：
 
-| Field | Range | Meaning |
+| 字段 | 范围 | 含义 |
 |---|---|---|
-| Auto trigger ratio | `0.1 – 0.99` | start generating at `thresholdTokens × value`; default `0.85` |
-| Summarization model | provider / model, or “Follow the conversation” | defaults to the model the conversation is using |
-| Failure circuit breaker | `0 – 10` | stop background attempts after this many consecutive failures; `0` stops immediately. After `failureCooldownMs` one probe is allowed through, and a success closes the breaker again |
+| 自动触发比例 | `0.1 – 0.99` | 达到 `thresholdTokens × 该值` 时开始生成；默认 `0.85` |
+| 摘要模型 | provider / model，或「跟随当前对话」 | 默认跟随当前对话所用的模型 |
+| 失败熔断次数 | `0 – 10` | 同一条摘要路由（`provider/model`）连续失败达到该次数后停止后台生成；`0` 表示立即停止。失败按路由计数、不是进程全局，所以一个被限流的模型不会连带静音使用其它路由的会话。经过 `failureCooldownMs` 后放行一次探针，成功即闭合该路由的熔断；切换摘要模型会重置计数 |
 
-The page lists the model catalog from `ctx.remote.models.catalog()`, so a custom
-`summarizationProvider` / `summarizationModel` pair can be picked from the models
-this deployment actually routes.
+模型下拉列表来自 `ctx.remote.models.catalog()`，所以能选到这套部署真正在路由的
+`summarizationProvider` / `summarizationModel`。
 
-## The threshold is not 80% of the window
+字段下方有一张只读的**运行状态**卡片，显示宿主暴露的诊断信息：按状态分的暂存摘要数
+（生成中 / 就绪）、最近一次换入（时间 · 来源 · 区间 · 压缩 token）、最近一次闸门拒绝原因，
+以及当前处于熔断中的路由。
 
-DSH's `thresholdTokens` is not `contextWindow × thresholdRatio` alone. The pressure
-budget caps it, which puts the real trigger far lower than people expect:
+## 阈值不是窗口的 80%
+
+DSH 的 `thresholdTokens` 并不只是 `contextWindow × thresholdRatio`，压力预算会把它压下来，
+真实触发点比多数人以为的低得多：
 
 ```
 contextWindow           200 000
-reserved output          65 536   (maxTokens; defaults to headroomTokens)
+预留输出                 65 536   （maxTokens，默认取 headroomTokens）
 messageBudget        = 200 000 − 65 536 = 134 464
 pressureBudget       = 134 464 − 65 536 =  68 928
 thresholdTokens      = min(200 000 × 0.8, 68 928) = 68 928
-start at 85%         = 58 589
+85% 起手             = 58 589
 ```
 
-Every ratio in this plugin is expressed **relative to `thresholdTokens`**, never as
-an absolute token count, because an absolute constant tuned for one window size
-silently disables the feature on another. `test/spec.test.js` pins the 200k example
-to `68928` so a change in DSH's arithmetic cannot slip through unnoticed.
+本插件所有比例都是**相对 `thresholdTokens`** 表达的，从不用绝对 token 常量——为某个窗口
+调好的绝对常数换个窗口就会把功能悄悄关掉。`test/spec.test.js` 把 200k 这个例子钉在
+`68928`，DSH 的算术一变就会红。
 
-## Configuration
+## 配置
 
-### Bundle patch or profile patch
+### bundle patch 或 profile patch
 
 ```yaml
 - id: background-compaction
   name: 'dsh-background-compaction'
   config:
-    # Every BasicCompactionEngine key is forwarded unchanged:
+    # BasicCompactionEngine 的键原样透传：
     # thresholdRatio, headroomTokens, retainRatio, retainTokens,
     # summarizationProvider, summarizationModel, maxTokens,
     # compactionRetries, maxOverflowRetries, modelPolicies, auto
     background:
-      startRatio: 0.85           # start generating at this fraction of the threshold
-      tailRatio: 0.5             # verbatim tail cap, relative to thresholdTokens
-      minShadowedRatio: 0.1      # minimum useful span, relative to thresholdTokens
-      cacheWarmMs: 300000        # skip when the last routed request is older than this
-      holdTtlMs: 900000          # maximum age of a ready summary
-      maxSessions: 8             # sessions that may hold a summary at once
-      maxFailures: 2             # consecutive failures before the breaker opens
-      failureCooldownMs: 300000  # probe delay once the breaker is open
+      startRatio: 0.85           # 达到阈值的这个比例开始生成
+      tailRatio: 0.5             # 逐字保留的尾巴上限（相对 thresholdTokens）；超长回合退回 retainTokens 切点
+      minShadowedRatio: 0.1      # 被压缩区间的最小有用长度（相对 thresholdTokens）
+      cacheWarmMs: 300000        # 最近一次路由请求超过该时长就不启动
+      holdTtlMs: 900000          # 就绪摘要的最长存活时间
+      maxSessions: 8             # 同时保留摘要的会话数
+      maxFailures: 2             # 同一摘要路由连续失败多少次打开熔断
+      failureCooldownMs: 300000  # 熔断打开后多久放行一次探针
 ```
 
-The `background` section is validated at load time, not at the first trigger: a
-`startRatio` outside `(0,1)`, a negative duration, or a `minShadowedRatio` that is
-not below `startRatio` fails the plugin row with an actionable message. A silently
-inert configuration is worse than a broken one.
+`background` 段在**加载时**校验，不是等到第一次触发：`startRatio` 不在 `(0,1)`、时长是负数、
+`minShadowedRatio` 没有低于 `startRatio`，都会让这一行直接失败并给出可操作的信息。
+一个悄悄失效的配置比一个坏掉的配置更难查。
 
-`startRatio` and `maxFailures` are only taken from YAML **until the settings page
-writes the same key**; after that the settings file wins. `0` disables
-`cacheWarmMs` (cold-cache gate) and `holdTtlMs` (expiry) respectively.
+`startRatio` 与 `maxFailures` 只在**设置页写入同一个键之前**取 YAML；写之后就归设置文件。
+`cacheWarmMs` 与 `holdTtlMs` 设为 `0` 分别表示关掉冷缓存闸门与过期。
 
-### Settings file
+### 设置文件
 
-The settings page writes `<DSH_HOME>/background-compaction/config.json`
-(`~/.dsh/background-compaction/config.json` by default). It can be edited by hand
-and takes effect on the next load; the page saves live.
+设置页写的是 `<DSH_HOME>/background-compaction/config.json`（默认
+`~/.dsh/background-compaction/config.json`）。可以手改，下次加载生效；设置页则是即时生效。
 
 ```json
 {
@@ -199,55 +187,82 @@ and takes effect on the next load; the page saves live.
 }
 ```
 
-Precedence: **settings file > YAML config > built-in defaults.** A key only
-overrides YAML when the file actually carries it, so the page never silently pins
-the fields you did not touch. An empty `provider`/`model` pair means “follow the
-conversation”; the page then shows the model that is really in force.
+优先级：**设置文件 > YAML 配置 > 内置默认值**。只有文件里**真正出现**的键才覆盖 YAML，
+所以设置页永远不会把你没碰过的字段顺手钉死。`provider`/`model` 的空串对表示「跟随当前对话」，
+此时设置页会显示实际生效的模型。
 
-Writes are atomic (`tmp` → `fsync` → `rename`), and a corrupt file never blocks
-loading: the plugin logs the diagnostic and keeps the YAML values.
+写入是原子的（`tmp` → `fsync` → `rename`）；文件坏了也不会挡住加载：插件记一条诊断，
+然后继续用 YAML 的值。
 
-## When a held summary is discarded
+## 0.3.0 的关键行为
 
-A held summary is used at most once, and only while it still describes the exact
-prefix about to be compacted. Every rule below exists because a stale summary would
-silently corrupt the model's view; discarding one only costs a call.
+### 先剪枝、再摘要
 
-| Condition | Result |
+DSH 的压力路径（`compactPressure`）会先对超长工具结果跑一遍零模型的
+`toolResultPruner.pruneSession()` 再重新测量；剪完就回到 `thresholdTokens` 之下的话直接
+返回、不做摘要。本插件在自己接管的路径上复现这个顺序：
+
+- `totalTokens ≥ thresholdTokens` 时，在换入 held 摘要或走同步兜底之前先剪一次并重测；
+- 剪枝单独把压力解决掉 → 丢弃 held 摘要（`reason=pruned-below-threshold`），本 step 不压缩；
+- 剪完仍高于阈值 → 照常换入或继续。
+
+Web/桌面组合里 `dsh-web-app` 禁用了宿主平面的 `tool-result-pruner`，把它装进每个 preset 的
+isolate 组，所以插件先用 `ctx.get('toolResultPruner')`（宿主平面有该服务的组合），拿不到
+再走 `agentPresets.serviceFor(agent, 'toolResultPruner')`。剪枝替换了 held 摘要区间内的
+节点时，插件还会通过 `compaction/prune` 事件立即作废该摘要（`reason=pruned-into-span`）。
+
+### 长回合：`retainTokens` 兜底切点
+
+区间通常止于最新一条用户消息之前，把最近一整轮原样留下。一个长回合（多次工具调用）本身
+就可能超过逐字尾巴上限 `tailRatio × thresholdTokens`。这时 `selectRange` 不再直接跳过等到
+下一条用户消息，而是退回到基类的保留规则：在当前回合内部按「保留 `retainTokens` 后缀」的
+工具配对平衡切点切分（`retainTokens` 取路由策略解析值，200k 默认配置约 21.5k token）。
+这样生成的 held 摘要记录 `tailMode: 'retain'`（普通切分是 `'turn'`）；失效校验随后允许尾巴
+一直到 `max(tailRatio × thresholdTokens, 生成时的尾巴)`，超过才丢弃。
+
+### 摘要在什么情况下被丢弃
+
+一份 held 摘要最多用一次，而且只在它仍然精确描述「即将被压缩的那段前缀」时才用。下面每一条
+都是因为用错摘要会悄悄污染模型看到的上下文；丢掉它最多多花一次调用。
+
+| 条件 | 结果 |
 |---|---|
-| not `ready` yet | nothing to swap |
-| replay fingerprint differs | `summarize()` falls through to a real call |
-| routed provider/model changed | discarded |
-| first surface node changed | discarded |
-| the span no longer exists in the surface | discarded |
-| tail larger than `tailRatio × thresholdTokens` | discarded |
-| older than `holdTtlMs` | discarded |
-| an unmatched `compaction/start` exists | no new generation starts |
-| that marker predates the latest `session/end-seed` | stale marker from an earlier process, **not** a lock |
-| consecutive failures ≥ `maxFailures` | breaker open until `failureCooldownMs`, then one probe |
-| another compaction holds the lock at swap time (`busy`) | summary kept, retried at the next step boundary |
+| 还没 `ready` | 没有可换的东西 |
+| 重放指纹不一致 | `summarize()` 回退真实调用 |
+| 路由的 provider/model 变了 | 丢弃 |
+| surface 首节点变了 | 丢弃 |
+| 区间在 surface 里已不存在 | 丢弃 |
+| 工具结果剪枝替换了区间内的节点（`compaction/prune`） | 立即丢弃 |
+| 尾巴超过 `max(tailRatio × thresholdTokens, 生成时的尾巴)` | 丢弃 |
+| 超过 `holdTtlMs` | 丢弃 |
+| 存在未匹配的 `compaction/start` | 不启动新任务 |
+| 该标记早于最新的 `session/end-seed` | 上个进程生命周期的陈旧标记，**不算锁** |
+| 该摘要路由连续失败 ≥ `maxFailures` | 该路由熔断打开，直到 `failureCooldownMs` 后放行一次探针 |
+| 换入时别的压缩占着锁（`busy`） | 摘要保留，下一个 step 边界再试 |
 
-Any `compaction/start` — including `/compact` and overflow recovery — **aborts** an
-in-flight background summarization immediately.
+任何 `compaction/start`——包括 `/compact` 与上下文溢出恢复——都会**立即中止**在飞的
+后台总结。
 
-Subagent sessions (`delegationDepth > 0`) never precompute: their contexts are
-short and the win does not cover the cost. They keep the native synchronous path.
+子 agent 会话（`delegationDepth > 0`）从不预计算：它们上下文短，收益抵不上成本，
+继续走原生同步路径。
 
-## Logs and evidence
+## 日志与证据
 
-Every line the plugin emits starts with `background-compaction:`.
+插件打出的每一行都以 `background-compaction:` 开头。
 
-| Line | Meaning |
+| 日志 | 含义 |
 |---|---|
-| `engine ready …` | the engine mounted |
-| `started session=… origin=auto\|bcompact range=… shadowed=~…t` | a background generation began |
-| `held ready session=… ms=… usage=…` | the summary is usable |
-| `swap hit session=… range=… shadowed=~…t modelCalls=0` | committed with no model call |
-| `discarded summary session=… reason=…` | invalidated, see the table above |
-| `summarize miss … held=…` | fingerprint missed, a real summarization ran |
-| `skip session=… reason=…` | a gate refused to start (logged once per state change) |
+| `engine ready …` | 引擎挂载完成 |
+| `started session=… origin=auto\|bcompact mode=turn\|retain range=… shadowed=~…t` | 后台生成开始 |
+| `held ready session=… ms=… usage=…` | 摘要可用 |
+| `swap hit session=… range=… shadowed=~…t modelCalls=0` | 零模型调用换入成功 |
+| `pruned session=… count=… removedChars=… before=… after=… threshold=… resolved=…` | 阈值处跑了零模型的工具结果剪枝 |
+| `discarded summary session=… reason=…` | 失效丢弃，原因见上表 |
+| `held failed session=… route=… failures=n/m: …` | 后台生成失败，计入该路由的熔断 |
+| `summarize miss … held=…` | 指纹没命中，跑了一次真实总结 |
+| `skip session=… reason=…` | 某个闸门拒绝启动（同一状态只记一次） |
 
-A successful swap also writes `<DSH_HOME>/background-compaction/last-swap.json`:
+换入成功还会写 `<DSH_HOME>/background-compaction/last-swap.json`：
 
 ```json
 {
@@ -259,49 +274,64 @@ A successful swap also writes `<DSH_HOME>/background-compaction/last-swap.json`:
   "shadowedTokenCount": 40120,
   "summaryChars": 3180,
   "tailTokens": 4310,
+  "tailMode": "turn",
   "thresholdTokens": 68928,
   "totalTokensBefore": 46840,
   "messageCount": 4,
   "messages": [
     { "role": "system", "chars": 1180, "head": "You are a coding agent…" },
     { "role": "user",   "chars": 1900, "head": "This is an automatically generated checkpoint…" },
-    { "role": "user",   "chars": 220,  "head": "keep going on the login page" },
-    { "role": "assistant", "chars": 3400, "head": "Sure, I'll start by…" }
+    { "role": "user",   "chars": 220,  "head": "继续改登录页" },
+    { "role": "assistant", "chars": 3400, "head": "好的，我先看一下…" }
   ]
 }
 ```
 
-`messages` comes from `session.deriveMessages()` **after** the commit. The surface is
-a pure projection, so those messages are exactly what the next request sends.
+`messages` 来自提交**之后**的 `session.deriveMessages()`。surface 是纯投影，所以这些就是
+下一个请求真正发出去的内容。
 
-`range` is the replaced surface span (`result.shadowedRange`), not the seqs of the
-`compaction/*` markers. `shadowedTokens` and `tailTokens` share the route-priced
-unit; `shadowedTokenCount` is the heuristic count the engine writes into the durable
-log.
+`range` 是**被替换的 surface 区间**（`result.shadowedRange`），不是 `compaction/*` 标记
+事件的 seq。`shadowedTokens` 与 `tailTokens` 同量纲（按路由定价）；`shadowedTokenCount`
+是引擎写进持久日志的启发式计数。
 
-## Compatibility
+## 兼容性
 
-| Plugin | DSH | Notes |
+| 插件 | DSH | 说明 |
 |---|---|---|
-| `0.2.x` | `0.3.0-rc.1` + | current line; `engines.dsh: ^0.3.0-rc.1` |
-| `0.1.x` | `0.2.1-rc.2 … 0.2.3` | previous line, `peerDependencies` only |
+| `0.3.x` | `0.3.0-rc.1` 及以上 | 当前线；`engines.dsh: ^0.3.0-rc.1` |
+| `0.2.x` | `0.3.0-rc.1` 及以上 | 上一条线，没有下面的 0.3.0 行为 |
+| `0.1.x` | `0.2.1-rc.2 … 0.2.3` | 更早一线，只有 `peerDependencies` |
 
-What 0.3.0-rc.1 changed for this plugin:
+### 0.3.0 更新
 
-| Change | Symptom before the fix | Fix |
+- **先剪枝、再摘要**：压力路径先跑零模型的 `toolResultPruner`（宿主平面或 preset 的
+  isolate 组都能取到），剪完低于阈值就不再换入/摘要；`compaction/prune` 落进 held 区间时
+  立即作废该摘要。
+- **长回合尾窗兜底**：逐字尾巴超过上限时退回基类 `retainTokens` 平衡切点，不再整轮放弃；
+  `held` 与 `last-swap.json` 记录 `tailMode`。
+- **熔断器按摘要路由隔离**：失败按 `provider/model` 计数，一条路由故障不再连带静音其它路由；
+  切换摘要模型会重置计数。
+- **可观测性**：`remote.get()` 增加 `diagnostics`（暂存摘要状态计数、最近一次换入、最近一次
+  跳过原因、熔断中的路由）；设置页新增只读「运行状态」卡片（`build b10`）。
+- **切模型行为更正**：`agent/pre-step` 带 `modelSelection` 时，pre-step 期间会话日志的
+  request header 仍指向旧路由；已就绪的 held 摘要会照常在切换这一步换入（用旧路由预算）。
+  README 旧版说它会被「路由变化」规则丢掉，已更正并用 `test/swap.test.js` 钉住。
+
+### 0.3.0-rc.1 兼容修复（0.2.x 引入）
+
+| 变化 | 修之前的表现 | 处理 |
 |---|---|---|
-| `BasicCompactionEngine.static inject` gained `sessionProjections`, and the base constructor registers a projection with it | a subclass `static inject` replaces the parent table wholesale, so the engine stopped waiting for that service and crashed with `Cannot read properties of undefined (reading 'register')` whenever it was not already mounted | `static inject` now lists `sessionProjections` |
-| The model catalog moved off the Session controller (`remote.session.modelCatalog()` → `remote.models.catalog()`, 0.2.3-alpha.3) | the settings page always reported “model catalog unavailable” | the client calls `ctx.remote.models.catalog()` and injects `remote.models` |
-| `@deepseek-ai/dsh-session` is no longer a plugin; `Session`/`SessionStore` moved to `@deepseek-ai/dsh-session-store` and a Session is built from `SessionData` | test-only, the plugin imports neither package at runtime | `test/swap.test.js` builds the Session through `checkSessionLog` + `ArraySessionData` + `Session.fromData` |
+| `BasicCompactionEngine.static inject` 新增 `sessionProjections`，父类构造函数里就要用它注册投影 | 子类的 `static inject` 会整表替换父类的表，于是不再等待该服务；只要它没有恰好先挂好，就是 `Cannot read properties of undefined (reading 'register')` | `static inject` 补上 `sessionProjections` |
+| 模型目录离开 Session 控制器（`remote.session.modelCatalog()` → `remote.models.catalog()`，0.2.3-alpha.3） | 设置页永远显示「模型目录不可用」 | 客户端改调 `ctx.remote.models.catalog()`，并注入 `remote.models` |
+| `@deepseek-ai/dsh-session` 不再是插件，`Session`/`SessionStore` 迁到 `@deepseek-ai/dsh-session-store`，Session 由 `SessionData` 构造 | 只影响测试——运行时这两个包都不 import | `test/swap.test.js` 改用 `checkSessionLog` + `ArraySessionData` + `Session.fromData` |
 
-`agent/pre-step` also carries `modelSelection` now, which the parent engine uses to
-compact before a model switch. This plugin ignores the field: a held summary is
-dropped by the routed-target rule instead.
+`agent/pre-step` 的 payload 带 `modelSelection`，父类会先用它做「切模型前压缩」。本插件不读
+这个字段：只有日志里的路由真正变化之后，「路由变化即失效」那条规则才会丢掉 held 摘要
+（见上文 0.3.0 更新）。
 
-## How it attaches to DSH
+## 它是怎么接进 DSH 的
 
-The Web composition keeps the token **meter** on the host plane but moves the
-compaction **backend** into each agent preset:
+Web 组合把 token **meter** 留在宿主平面，只把压缩**后端**挪进每个 agent preset：
 
 ```yaml
 # dsh-web-app/cordis.patch.yml
@@ -320,73 +350,67 @@ compaction **backend** into each agent preset:
     - id: tool-result-pruner
 ```
 
-So every agent's `ctx.compaction` comes from its preset, inside an isolated scope.
-This plugin mounts **on the host plane** instead — it disables the host-plane
-`compaction-basic` row and inserts its own engine there — and works through
-`agent/pre-step`, which bubbles to the root:
+也就是说每个 agent 的 `ctx.compaction` 来自它的 preset，并且被 isolate 隔离。本插件反过来
+挂在**宿主平面**——禁用宿主平面的 `compaction-basic` 行，在那里插入自己的引擎——通过
+`agent/pre-step`（事件会冒泡到根）工作：
 
-- it commits its summary through the inherited `compactRegion`, so it does not need
-  to be the agent's `ctx.compaction`;
-- the preset engine stays in place as the fallback: overflow recovery, `/compact`,
-  and any step where the summary did not arrive in time;
-- both read the same `ctx.tokenMeter` and the same threshold arithmetic, and the
-  durable `compaction/start` marker serializes them, so only one compaction runs at
-  a time.
+- 它用继承来的 `compactRegion` 提交摘要，所以不需要自己是 agent 的 `ctx.compaction`；
+- preset 里的引擎原样保留作为兜底：上下文溢出恢复、`/compact`，以及摘要没赶上的那些 step；
+- 两者读同一个 `ctx.tokenMeter`、同一套阈值算术，并且持久的 `compaction/start` 标记会把
+  它们串行化，所以同一时刻只有一次压缩在跑。
 
-That is deliberate: **take over the timing, keep a fallback that cannot get it
-wrong.**
+这是有意的：**接管时机，同时留一条不会出错的退路。**
 
-### What is overridden
+### 覆盖了哪些成员
 
-| Member | Treatment | Why |
+| 成员 | 处理 | 原因 |
 |---|---|---|
-| `static Config` | extended | adds the `background` section |
-| `constructor` | overridden | splits the config, loads settings, registers hooks |
-| `compactIfNeeded` | overridden | prefers a held summary on the pressure path |
-| `summarize` | overridden | a fingerprint hit returns the held result |
-| `compactNow` | **not** overridden | it runs with `owner: null`, and the public `compactRegion` requires an open turn — a swap cannot happen there |
-| `compactRegion` | not overridden | the durable transaction must stay exactly as shipped |
+| `static Config` | 扩展 | 增加 `background` 段 |
+| `constructor` | 覆盖 | 拆分配置、读设置、注册钩子 |
+| `compactIfNeeded` | 覆盖 | pressure 分支先剪枝，再优先用 held |
+| `summarize` | 覆盖 | 指纹命中直接返回 held 结果 |
+| `compactNow` | **不覆盖** | 它跑在 `owner: null` 下，而公开的 `compactRegion` 要求 open turn——那里没法换入 |
+| `compactRegion` | 不覆盖 | 持久事务必须和官方完全一致 |
 
-## Development
+## 开发
 
 ```bash
-npm install     # DSH packages pinned to 0.3.0-rc.1
-npm test        # 117 cases
+npm install     # DSH 包钉在 0.3.0-rc.1
+npm test        # 135 个用例
 ```
 
-| File | What it pins |
+| 文件 | 钉住什么 |
 |---|---|
-| `test/spec.test.js` | the 200k-window threshold is **68928** — the threshold arithmetic |
-| `test/swap.test.js` | a full swap against a **real Session**, asserting the model call count does not grow |
-| `test/integration.test.js` | a real Cordis `Context`, the real `BasicCompactionEngine` superclass, and activation through `ctx.plugin()` the way the Loader does it |
-| `test/remote.test.js` | the client's inlined Remote contract matches the host module |
-| `test/settings.test.js` | atomic writes, corrupt-file tolerance, unknown-key preservation |
-| `test/policy.test.js`, `test/held.test.js`, `test/range.test.js` | the trigger gates, the invalidation matrix, and tool-pairing-balanced cut points |
+| `test/spec.test.js` | 200k 窗口的阈值必须是 **68928** —— 阈值算术 |
+| `test/swap.test.js` | 用**真实 Session** 跑完整换入、切模型这一步以及「先剪枝再换入」的顺序，断言模型调用次数不增加 |
+| `test/integration.test.js` | 真实 Cordis `Context`、真实 `BasicCompactionEngine` 父类，按 Loader 的方式经 `ctx.plugin()` 激活，以及先剪枝再摘要的闸门 |
+| `test/breaker.test.js` | 熔断器按摘要路由隔离 |
+| `test/remote.test.js` | 客户端内联的 Remote 契约与宿主模块一致 |
+| `test/settings.test.js` | 原子写、损坏文件容错、未知键保留 |
+| `test/policy.test.js`、`test/held.test.js`、`test/range.test.js` | 触发闸门、失效矩阵、工具调用配对平衡的切分点，包括长回合的 `retainTokens` 兜底 |
 
-### Why the DSH packages are devDependencies
+### 为什么 DSH 包是 devDependencies
 
-The 0.3 desktop build keeps its packages inside `resources/app.asar`, which plain
-Node cannot traverse, so tests install their own copies at the pinned version.
+0.3 的桌面版把包放在 `resources/app.asar` 里，普通 Node 走不进去，所以测试自己装一份
+钉死版本的副本。
 
-Those copies never shadow the running host: DSH's profile resolution
-(`profile-resolution` in `dsh-app-boot`) intercepts bare specifiers for a **linked**
-plugin by walking its ancestor `node_modules` positions and, at the first position
-whose package manifest lists the name in `peerDependencies`, resolving straight to
-the installation's copy. That is why the peer ranges must stay correct — they are
-the resolution contract, not just a version statement.
+这些副本不会污染运行中的宿主：DSH 的 profile 解析层（`dsh-app-boot` 的
+`profile-resolution`）对**链接进来的插件**会逐层检查祖先 `node_modules`，在第一个
+`package.json` 把该名字列进 `peerDependencies` 的位置，直接解析到**安装目录里的同一份**。
+所以 peer 范围必须写对——它是解析契约，不只是版本声明。
 
-## Troubleshooting
+## 排错
 
-| Symptom | Cause | Fix |
+| 症状 | 原因 | 处理 |
 |---|---|---|
-| Plugins page shows the bundle as incompatible | DSH is older than `0.3.0-rc.1` | upgrade DSH, or stay on plugin `0.1.x` |
-| Settings page says `cannot get property "remote.<ns>" without inject` | the renderer is still running the previous client bundle | fully quit and reopen DSH; the footer's `build bX` tells you which one loaded |
-| Code changes have no effect and no new log lines appear | the profile holds a **copy**, not a link | reinstall with `link:`/`file:`, or use a junction |
-| Settings page says `settings remote is not mounted` | `ctx.remote.$mount` failed | check the host log for `settings remote unavailable` |
-| `/bcompact` answers “not enough history to compact” | the compactable span is under 512 tokens | talk a couple more turns, or read one file |
-| The automatic path never fires | the context has not reached `thresholdTokens × startRatio`, or the span is under `minShadowedRatio` | check the `skip … reason=` log line; remember the threshold is ~68.9k on a 200k window, not 160k |
-| Background work stopped after failures | the circuit breaker is open | wait `failureCooldownMs`, or set `maxFailures` higher in settings |
+| 插件页显示 bundle 不兼容 | DSH 低于 `0.3.0-rc.1` | 升级 DSH，或留在插件 `0.1.x` |
+| 设置页报 `cannot get property "remote.<ns>" without inject` | 渲染进程还在跑上一版客户端 bundle | 完全退出并重开 DSH；页脚的 `build bX` 能告诉你是哪一版 |
+| 改了代码没反应、也没有新日志 | profile 里是**拷贝**而不是链接 | 用 `link:`/`file:` 重装，或用 junction |
+| 设置页报 `settings remote is not mounted` | `ctx.remote.$mount` 失败 | 看宿主日志里的 `settings remote unavailable` |
+| `/bcompact` 回「历史太短，压缩没有意义」 | 可压缩区间不足 512 token | 多聊两轮，或读一个文件 |
+| 自动路径一直不触发 | 上下文没到 `thresholdTokens × startRatio`，或区间小于 `minShadowedRatio` | 看 `skip … reason=` 那一行；记住 200k 窗口的阈值是 ~68.9k，不是 160k |
+| 失败几次之后后台彻底不动了 | 该摘要路由的熔断打开 | 等 `failureCooldownMs`，或在设置页把 `maxFailures` 调大 |
 
-## License
+## 许可
 
 MIT

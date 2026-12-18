@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     // Visible build stamp: the settings panel is the only surface that can tell
     // which client bundle the renderer actually loaded, and Electron keeps the
     // previous bundle until the window itself reloads.
-    const BUILD = 'b9'
+    const BUILD = 'b10'
     const NS = 'background-compaction'
 
     /* ------------------------------------------------------------------ */
@@ -42,7 +42,15 @@ window.__ModuleLoader__.load({
       provider: 'provider',
       modelId: 'model',
       failures: '失败熔断次数',
-      failuresHint: '后台摘要连续失败达到这个次数后停止尝试，直到一次压缩成功。0 表示立即停止。',
+      failuresHint: '同一摘要路由连续失败达到这个次数后停止后台尝试，经过冷却时间放行一次探针；切换摘要模型会重置。0 表示立即停止。',
+      statusTitle: '运行状态',
+      statusHeld: '暂存摘要',
+      statusRunning: '生成中',
+      statusReady: '就绪',
+      statusLastSwap: '最近一次换入',
+      statusLastSkip: '最近一次跳过',
+      statusBreakers: '熔断中的路由',
+      statusNone: '无',
       loading: '加载中…',
       saving: '保存中…',
       saved: '已保存，立即生效',
@@ -70,7 +78,15 @@ window.__ModuleLoader__.load({
       provider: 'provider',
       modelId: 'model',
       failures: 'Failure circuit breaker',
-      failuresHint: 'Stop background attempts after this many consecutive failures, until one compaction succeeds. 0 stops immediately.',
+      failuresHint: 'Stop background attempts on a summarization route after this many consecutive failures; one probe is allowed after the cooldown. Changing the summarization model resets it. 0 stops immediately.',
+      statusTitle: 'Runtime status',
+      statusHeld: 'Held summaries',
+      statusRunning: 'generating',
+      statusReady: 'ready',
+      statusLastSwap: 'Last swap',
+      statusLastSkip: 'Last skip',
+      statusBreakers: 'Open breakers',
+      statusNone: 'None',
       loading: 'Loading…',
       saving: 'Saving…',
       saved: 'Saved and applied',
@@ -161,6 +177,10 @@ window.__ModuleLoader__.load({
 .bgc-foot { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--dsw-alias-label-secondary, #6b7280); }
 .bgc-status[data-tone="error"] { color: var(--dsw-alias-state-error-primary, #dc2626); }
 .bgc-status[data-tone="ok"] { color: var(--dsw-alias-state-success-primary, #16a34a); }
+.bgc-diag { display: flex; flex-direction: column; gap: 8px; }
+.bgc-diag-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 12px; }
+.bgc-diag-label { color: var(--dsw-alias-label-secondary, #6b7280); white-space: nowrap; }
+.bgc-diag-value { font-variant-numeric: tabular-nums; text-align: right; word-break: break-word; }
 .bgc-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; word-break: break-all; }
 `
 
@@ -225,6 +245,7 @@ window.__ModuleLoader__.load({
         const [catalogFailed, setCatalogFailed] = useState(false)
         const [catalogError, setCatalogError] = useState('')
         const [settingsFile, setSettingsFile] = useState('')
+        const [diagnostics, setDiagnostics] = useState(undefined)
         const [status, setStatus] = useState({ tone: 'idle', text: '' })
         const [menuOpen, setMenuOpen] = useState(false)
         const [manualPair, setManualPair] = useState(undefined)
@@ -251,6 +272,7 @@ window.__ModuleLoader__.load({
               setSettings(snapshot.settings)
               setEffective(snapshot.effective)
               setSettingsFile(snapshot.paths?.settings ?? '')
+              setDiagnostics(snapshot.diagnostics)
             } catch (error) {
               if (!cancelled) setStatus({ tone: 'error', text: `${t('loadFailed')}: ${error?.message ?? error}` })
               return
@@ -282,6 +304,7 @@ window.__ModuleLoader__.load({
               if (!mounted.current || sequence !== saveSequence.current) return
               setSettings(snapshot.settings)
               setEffective(snapshot.effective)
+              setDiagnostics(snapshot.diagnostics)
               setStatus({ tone: 'ok', text: t('saved') })
             } catch (error) {
               if (!mounted.current || sequence !== saveSequence.current) return
@@ -292,6 +315,7 @@ window.__ModuleLoader__.load({
                 if (mounted.current && sequence === saveSequence.current) {
                   setSettings(snapshot.settings)
                   setEffective(snapshot.effective)
+                  setDiagnostics(snapshot.diagnostics)
                 }
               } catch {
                 /* keep the previous value */
@@ -340,6 +364,40 @@ window.__ModuleLoader__.load({
 
         const ratioValid = ratio > 0 && ratio < 1
         const failuresValid = Number.isInteger(failures) && failures >= 0 && failures <= 10
+
+        const heldCounts = diagnostics?.held ?? { total: 0, running: 0, ready: 0 }
+        const lastSwap = diagnostics?.lastSwap ?? null
+        const lastSkip = diagnostics?.lastSkip ?? null
+        const openBreakers = Array.isArray(diagnostics?.breakers) ? diagnostics.breakers : []
+        const formatTime = (at) => {
+          try {
+            return new Date(at).toLocaleString()
+          } catch {
+            return String(at)
+          }
+        }
+        const diagRows = [
+          [
+            t('statusHeld'),
+            `${heldCounts.total} (${t('statusRunning')} ${heldCounts.running} / ${t('statusReady')} ${heldCounts.ready})`,
+          ],
+          [
+            t('statusLastSwap'),
+            lastSwap === null
+              ? t('statusNone')
+              : `${formatTime(lastSwap.at)} · ${lastSwap.origin} · ${lastSwap.range?.start}-${lastSwap.range?.end} · ~${lastSwap.shadowedTokens}t`,
+          ],
+          [
+            t('statusLastSkip'),
+            lastSkip === null ? t('statusNone') : `${formatTime(lastSkip.at)} · ${lastSkip.reason}`,
+          ],
+          [
+            t('statusBreakers'),
+            openBreakers.length === 0
+              ? t('statusNone')
+              : openBreakers.map((entry) => `${entry.route} (${entry.failures})`).join(', '),
+          ],
+        ]
 
         const rows = [
           h(
@@ -567,6 +625,23 @@ window.__ModuleLoader__.load({
             h('p', { className: 'bgc-desc' }, t('description')),
           ),
           h('div', { className: 'bgc-card' }, rows),
+          h(
+            'div',
+            { className: 'bgc-card' },
+            h('div', { className: 'bgc-row-head' }, h('span', { className: 'bgc-label' }, t('statusTitle'))),
+            h(
+              'div',
+              { className: 'bgc-diag' },
+              diagRows.map(([label, value]) =>
+                h(
+                  'div',
+                  { className: 'bgc-diag-row', key: label },
+                  h('span', { className: 'bgc-diag-label' }, label),
+                  h('span', { className: 'bgc-diag-value' }, value),
+                ),
+              ),
+            ),
+          ),
           h(
             'div',
             { className: 'bgc-foot' },

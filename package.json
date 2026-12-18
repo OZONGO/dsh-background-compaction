@@ -1,6 +1,6 @@
 {
   "name": "dsh-background-compaction",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Background context compaction for DeepSeek Harness: summarize ahead of the threshold, swap in on the next turn.",
   "type": "module",
   "license": "MIT",
@@ -28,7 +28,7 @@
     "src",
     "cordis.patch.yml",
     "README.md",
-    "README.zh.md",
+    "README.en.md",
     "LICENSE"
   ],
   "dsh": {
