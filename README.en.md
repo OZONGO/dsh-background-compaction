@@ -1,6 +1,6 @@
 # dsh-background-compaction
 
-[![npm](https://img.shields.io/npm/v/dsh-background-compaction.svg)](https://www.npmjs.com/package/dsh-background-compaction)
+[![npm](https://img.shields.io/badge/npm-v0.3.0-ea7233.svg)](https://www.npmjs.com/package/dsh-background-compaction)
 [![license](https://img.shields.io/npm/l/dsh-background-compaction.svg)](LICENSE)
 ![DSH](https://img.shields.io/badge/DSH-0.3.0--rc.1%2B-4d6bfe)
 

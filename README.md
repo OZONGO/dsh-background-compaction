@@ -1,6 +1,6 @@
 # dsh-background-compaction
 
-[![npm](https://img.shields.io/npm/v/dsh-background-compaction.svg)](https://www.npmjs.com/package/dsh-background-compaction)
+[![npm](https://img.shields.io/badge/npm-v0.3.0-ea7233.svg)](https://www.npmjs.com/package/dsh-background-compaction)
 [![license](https://img.shields.io/npm/l/dsh-background-compaction.svg)](LICENSE)
 ![DSH](https://img.shields.io/badge/DSH-0.3.0--rc.1%2B-4d6bfe)
 
@@ -42,8 +42,8 @@ step 边界用**零次模型调用**换进去。用户不用再等摘要。
 
 | | |
 |---|---|
-| DSH | `0.3.0-rc.1` 或更高的 `0.3.x`（写在 `engines.dsh` 里） |
-| Node.js | `>= 22.12.0`（DSH 本体可能要求更高） |
+| DSH | `0.3.0-rc.1` 或更高的版本|
+| Node.js | `>= 22.12.0` |
 | Profile | 桌面版或 Web 版；插件需要宿主平面和 `settings.section` 插槽 |
 
 DSH 版本由宿主把关：低版本会打出 `skipping profile bundle "dsh-background-compaction"`，
